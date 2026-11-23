@@ -35,16 +35,16 @@ For hosts requiring physical-uplink binding, the private `/var/lib/sbm/physical-
 
 SBM posts macOS notifications when a session connects, loses its verified connection, recovers, disconnects, or switches nodes. A switch shows the previous and current node, and a recovery shows both when the node changed.
 
-Both foreground and background sessions deliver alerts to the active desktop user. Events that happen with no desktop user are skipped. The first alert asks macOS to allow notifications for **SBM**. To grant permission or send a test alert without changing the VPN session, run this as your desktop user:
+Both foreground and background sessions deliver alerts to the active desktop user. Events that happen with no desktop user are skipped. Open **SBM** from Applications to request notification permission. The first alert can also ask macOS to allow notifications for **SBM**. To grant permission or send a test alert without changing the VPN session, run this as your desktop user:
 
 ```sh
-open -n -a /opt/sbm/SBM.app --args --test
+open -n -a /Applications/SBM.app --args --test
 ```
 
 In System Settings → Notifications, select **SBM** to enable banners and Notification Center history. Focus and the sender’s settings control banner presentation and previews.
 
 ## Development and releases
 
-To build an installable executable from source on macOS, run `sh scripts/build-notifier.sh` before building the Go CLI. Normal Go tests can run without building the notifier.
+On macOS, `sh scripts/build-app.sh` builds the universal desktop app at `app/build/SBM.app`. To build an installable CLI from source, run the same command before building the Go executable so it embeds the signed app. Normal Go tests can run without building the notifier.
 
 Install Go 1.27.4 and run `go test -race ./...` and `go vet ./...`. A canonical version tag triggers the release workflow, which publishes Apple Silicon and Intel macOS archives and `checksums.txt` after checks pass.
