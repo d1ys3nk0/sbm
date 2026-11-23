@@ -395,7 +395,7 @@ func serveDaemon(ctx context.Context, c *controller) error {
 		control.Close()
 		return err
 	}
-	notifications := desktopnotify.New("SBM")
+	notifications := desktopnotify.New()
 	defer notifications.Close()
 	d := daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, run: func(ctx context.Context, profile sessionProfile, state func(string), probe func(verifiedNode)) error {
 		return c.runSession(ctx, profile.Name, state, probe)
@@ -451,7 +451,7 @@ func foreground(ctx context.Context, c *controller, name string, ready chan<- er
 		ready <- err
 		return err
 	}
-	notifications := desktopnotify.New("SBM")
+	notifications := desktopnotify.New()
 	defer notifications.Close()
 	d := &daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, run: func(ctx context.Context, profile sessionProfile, state func(string), probe func(verifiedNode)) error {
 		return c.runSession(ctx, profile.Name, state, probe)
