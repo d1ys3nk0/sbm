@@ -64,21 +64,29 @@ func (c *controller) watchNodes(generation string, proxy proxyConfig) (string, e
 	return selected, err
 }
 
-func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState) (string, error) {
+func (c *controller) currentNode(proxy proxyConfig) (string, error) {
 	response := c.proxyAPI(proxy.Secret, proxy.Traffic, nil)
 	var group struct{ Now string }
 	if response.code != 0 || json.Unmarshal([]byte(response.stdout), &group) != nil || group.Now == "" {
 		return "", errors.New("Could not read the active SBM proxy selection")
 	}
+	return group.Now, nil
+}
 
-	activeIndex := slices.Index(proxy.Nodes, group.Now)
+func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState) (string, error) {
+	current, err := c.currentNode(proxy)
+	if err != nil {
+		return "", err
+	}
+
+	activeIndex := slices.Index(proxy.Nodes, current)
 	if activeIndex >= 0 {
-		healthy, err := c.checkNode(proxy.Secret, group.Now)
+		healthy, err := c.checkNode(proxy.Secret, current)
 		if err != nil {
 			return "", err
 		}
 		if healthy {
-			return group.Now, nil
+			return current, nil
 		}
 		if err := c.selectNode(proxy.Secret, proxy.Traffic, unavailableNode); err != nil {
 			return "", err

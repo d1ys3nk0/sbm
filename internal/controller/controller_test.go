@@ -578,7 +578,11 @@ func TestVerifiedSelectionAfterFailoverAndRouteChecks(t *testing.T) {
 		{"third", "third", "third", false, false},
 	} {
 		healthyNode, routeFails, selectionFails = step.healthyNode, step.routeFails, step.selectionFails
-		got, err := c.verifiedSelection(context.Background(), generation, proxy)
+		selected, issue, err := c.checkSessionServer(context.Background(), generation, proxy, nil)
+		got := selected
+		if issue != "" {
+			got = ""
+		}
 		if (err != nil) != selectionFails || got != step.wantVerified {
 			t.Fatalf("verified %q, error %v, want %q", got, err, step.wantVerified)
 		}

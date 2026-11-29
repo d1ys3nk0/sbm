@@ -17,6 +17,8 @@ type statusReply struct {
 	Health         string            `json:"health"`
 	Error          string            `json:"error"`
 	Details        map[string]string `json:"details"`
+	*ServerStatus
+	Servers []server `json:"servers,omitempty"`
 }
 
 func (c *controller) request(ctx context.Context, req Request) (statusReply, error) {

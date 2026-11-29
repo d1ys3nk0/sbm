@@ -17,19 +17,29 @@ type verifiedNode struct {
 	id, label string
 }
 
-func (c *controller) verifiedSelection(ctx context.Context, generation string, proxy proxyConfig) (string, error) {
-	node, err := c.watchNodes(generation, proxy)
-	if err != nil || node == "" {
-		return "", err
+func (c *controller) checkSessionServer(ctx context.Context, generation string, proxy proxyConfig, selection *sessionServers) (active, issue string, err error) {
+	if selection != nil && selection.pin != "" {
+		active, issue, err = selection.checkPinned()
+	} else {
+		active, err = c.watchNodes(generation, proxy)
+		switch {
+		case err != nil:
+			issue = "Could not check automatic SBM server selection"
+			if current, readErr := c.currentNode(proxy); readErr == nil && current != unavailableNode {
+				active = current
+			}
+		case active == "":
+			issue = "No healthy subscription server found"
+		}
 	}
-	if c.checkRoutes(ctx) != nil {
-		return "", nil
+	if active != "" && err == nil && c.checkRoutes(ctx) != nil {
+		issue = "Configured route check failed"
 	}
-	return node, nil
+	return active, issue, err
 }
 
 // runSession owns its child directly; no persisted PID is used to signal it.
-func (c *controller) runSession(ctx context.Context, name string, state func(string), probe func(verifiedNode)) (retErr error) {
+func (c *controller) runSession(ctx context.Context, name string, state func(string), probe func(verifiedNode), control *serverControl) (retErr error) {
 	state("connecting")
 	if err := c.pendingSession(); err != nil {
 		return errors.Join(errSessionCleanup, err)
@@ -93,6 +103,24 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 	proxy, err := c.proxyConfig(generation)
 	if err != nil {
 		return err
+	}
+	var selection *sessionServers
+	var requests <-chan serverRequest
+	if profile.Policy == nil {
+		selection = &sessionServers{
+			c: c, proxy: proxy, labels: display.Labels,
+			path: c.path("server-selection-" + name + ".json"),
+		}
+		if selection.pin, err = readServerPin(selection.path); err != nil {
+			return err
+		}
+		for _, id := range proxy.Nodes {
+			selection.servers = append(selection.servers, *selection.describe(id))
+		}
+		if control != nil {
+			selection.control = control
+			requests = control.requests
+		}
 	}
 	uplink, err := c.configuredUplink()
 	if err != nil {
@@ -169,11 +197,41 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 	if err := start(); err != nil {
 		return err
 	}
+	// Finish checks through the same status and notification path for timer
+	// checks, manual changes and GeoIP activation.
+	report := func(active, issue string, err error) bool {
+		healthy := active != "" && issue == "" && err == nil
+		if selection != nil {
+			selection.publish(active, issue)
+		}
+		if healthy {
+			state("healthy")
+			label := display.Labels[active]
+			if label == "" {
+				label = active
+			}
+			probe(verifiedNode{id: active, label: label})
+		} else {
+			state("unhealthy")
+			probe(verifiedNode{})
+			if err != nil {
+				fmt.Fprintln(c.errOut, "SBM health check failed")
+			}
+		}
+		return healthy
+	}
+	check := func() (bool, error) {
+		active, issue, err := c.checkSessionServer(ctx, generation, proxy, selection)
+		return report(active, issue, err), err
+	}
 	activate := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		state("connecting")
+		if selection != nil {
+			selection.publish("", "")
+		}
 		if err := stop(); err != nil {
 			return err
 		}
@@ -186,9 +244,12 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		state("running")
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
-			if node, err := c.verifiedSelection(ctx, generation, proxy); err == nil && node != "" {
-				state("healthy")
+			healthy, err := check()
+			if healthy {
 				return nil
+			}
+			if errors.Is(err, errServerSelectionUncertain) {
+				return err
 			}
 			if !pause(ctx, time.Second) {
 				break
@@ -202,6 +263,9 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 	}
 
 	state("running")
+	if selection != nil {
+		selection.publish("", "")
+	}
 	ticker := time.NewTimer(0)
 	defer ticker.Stop()
 	geoipTicker := time.NewTicker(time.Hour)
@@ -213,12 +277,38 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		case err := <-exited:
 			cmd = nil
 			return fmt.Errorf("sing-box stopped unexpectedly: %v", err)
+		case request := <-requests:
+			err := ctx.Err()
+			if err == nil {
+				err = selection.selectServer(ctx, request.id)
+			}
+			if err == nil {
+				if request.id == autoServer {
+					// Returning to Auto succeeds once saved, even if its first
+					// health check cannot find a usable server.
+					check()
+				} else {
+					issue := ""
+					if c.checkRoutes(ctx) != nil {
+						issue = "Configured route check failed"
+					}
+					report(request.id, issue, nil)
+				}
+				ticker.Reset(30 * time.Second)
+			}
+			request.reply <- serverResponse{status: &control.snapshot.Load().ServerStatus, err: err}
+			if errors.Is(err, errServerSelectionUncertain) {
+				return err
+			}
 		case reply := <-c.geoipUpdates:
 			err := update(false)
 			reply <- err
 			if err != nil {
 				if _, journalErr := os.Lstat(c.path("geoip-activation.json")); journalErr == nil {
 					return errors.Join(errSessionCleanup, err)
+				}
+				if errors.Is(err, errServerSelectionUncertain) {
+					return err
 				}
 			}
 		case <-geoipTicker.C:
@@ -227,26 +317,17 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 				if _, journalErr := os.Lstat(c.path("geoip-activation.json")); journalErr == nil {
 					return errors.Join(errSessionCleanup, err)
 				}
+				if errors.Is(err, errServerSelectionUncertain) {
+					return err
+				}
 			}
 		case <-ticker.C:
 			current, err := c.configuredUplink()
 			if err != nil || current != uplink {
 				return errUplinkChanged
 			}
-			node, err := c.verifiedSelection(ctx, generation, proxy)
-			if err == nil && node != "" {
-				state("healthy")
-				label := display.Labels[node]
-				if label == "" {
-					label = node
-				}
-				probe(verifiedNode{id: node, label: label})
-			} else {
-				state("unhealthy")
-				probe(verifiedNode{})
-				if err != nil {
-					fmt.Fprintln(c.errOut, "SBM health check failed")
-				}
+			if _, err := check(); errors.Is(err, errServerSelectionUncertain) {
+				return err
 			}
 			ticker.Reset(30 * time.Second)
 		}

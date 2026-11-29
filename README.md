@@ -31,6 +31,18 @@ For hosts requiring physical-uplink binding, the private `/var/lib/sbm/physical-
 
 `sudo sbm update-geoip` updates the applicable GeoIP rule set. SBM checks at startup, repeats successful checks after seven days, and retries failures hourly. During a session, a changed rule set is activated by restarting the owned sing-box process and verifying node connectivity and configured routes; failed activation restores the previous rules and retains a recovery journal if restoration cannot be confirmed. Configure optional private route checks in `/var/lib/sbm/route-checks.json` as a JSON array of objects containing `name`, `url`, and optional `expected_status` (default 200). These checks can cover proxy, direct, and tailnet destinations.
 
+### Choose a subscription server
+
+```sh
+sudo sbm servers
+sudo sbm select <server-id>
+sudo sbm select --auto
+```
+
+Use `servers` during a foreground or background subscription session to list server names and IDs. Copy the full ID to `select`. Auto is the default and keeps the current server while it passes health checks. When you select a server, SBM tests it before switching and remembers the pin for that profile across reconnects. Switching may interrupt existing proxied connections. Use `status` or `status --json` to see the mode, pin, active server, and any selection issue.
+
+If the requested server fails its download check, SBM keeps the previous selection. If a pinned server later goes offline, SBM retries it and blocks proxied traffic until it recovers or you change the selection. If a subscription refresh removes the server, the pin stays in place and status reports that the server is missing. Choose another listed server or use `select --auto` to resume automatic failover. Direct routes continue to follow the existing routing policy.
+
 ## macOS notifications
 
 SBM posts macOS notifications when a session connects, loses its verified connection, recovers, disconnects, or switches nodes. A switch shows the previous and current node, and a recovery shows both when the node changed.

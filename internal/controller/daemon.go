@@ -17,8 +17,9 @@ import (
 )
 
 type Request struct {
-	Action  string `json:"action"`
-	Profile string `json:"profile,omitempty"`
+	Action   string `json:"action"`
+	Profile  string `json:"profile,omitempty"`
+	ServerID string `json:"server_id,omitempty"`
 }
 
 type Status struct {
@@ -27,6 +28,8 @@ type Status struct {
 	SavedProfile string `json:"saved_profile,omitempty"`
 	Error        string `json:"error,omitempty"`
 	Health       string `json:"-"`
+	*ServerStatus
+	Servers []server
 }
 
 func (s Status) MarshalJSON() ([]byte, error) {
@@ -67,7 +70,9 @@ func (s Status) MarshalJSON() ([]byte, error) {
 		Health         string            `json:"health"`
 		Error          string            `json:"error"`
 		Details        map[string]string `json:"details"`
-	}{state, mode, s.Profile, s.SavedProfile, health, message, map[string]string{"stage": s.State}})
+		*ServerStatus
+		Servers []server `json:"servers,omitempty"`
+	}{state, mode, s.Profile, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.ServerStatus, s.Servers})
 }
 
 type sessionProfile struct{ Name string }
@@ -88,6 +93,7 @@ type daemon struct {
 	done       chan struct{}
 	session    *os.File
 	foreground bool
+	servers    *serverControl
 }
 
 func (d *daemon) loadProfile(name string) (sessionProfile, error) {
@@ -108,7 +114,14 @@ func (d *daemon) loadProfile(name string) (sessionProfile, error) {
 func (d *daemon) snapshot() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.status
+	status := d.status
+	if d.servers != nil {
+		if snapshot := d.servers.snapshot.Load(); snapshot != nil {
+			status.ServerStatus = &snapshot.ServerStatus
+			status.Health = snapshot.health
+		}
+	}
+	return status
 }
 
 func (d *daemon) setState(state string) {
@@ -180,16 +193,30 @@ func (d *daemon) launch(name string, persistent bool) <-chan struct{} {
 				delay = min(delay*2, 5*time.Minute)
 				continue
 			}
-			err = d.run(ctx, profile, func(state string) {
+			reportState := func(state string) {
 				if state == "connected" {
 					delay = 5 * time.Second
 				}
 				d.setState(state)
-			}, func(node verifiedNode) {
+			}
+			reportNode := func(node verifiedNode) {
 				if ctx.Err() == nil {
 					notifications.observe(node)
 				}
-			})
+			}
+			if d.run != nil {
+				err = d.run(ctx, profile, reportState, reportNode)
+			} else {
+				control := &serverControl{requests: make(chan serverRequest), done: make(chan struct{})}
+				d.mu.Lock()
+				d.servers = control
+				d.mu.Unlock()
+				err = d.controller.runSession(ctx, profile.Name, reportState, reportNode, control)
+				d.mu.Lock()
+				d.servers = nil
+				close(control.done)
+				d.mu.Unlock()
+			}
 			cleanupFailed = errors.Is(err, errSessionCleanup)
 			if ctx.Err() != nil {
 				if cleanupFailed {
@@ -238,6 +265,10 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 	}
 	if req.Action == "update-geoip" {
 		return d.updateGeoIP()
+	}
+	if req.Action == "servers" || req.Action == "select" {
+		status, err := d.handleServers(req)
+		return status, nil, err
 	}
 	d.control.Lock()
 	defer d.control.Unlock()
@@ -397,9 +428,7 @@ func serveDaemon(ctx context.Context, c *controller) error {
 	}
 	notifications := desktopnotify.New()
 	defer notifications.Close()
-	d := daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, run: func(ctx context.Context, profile sessionProfile, state func(string), probe func(verifiedNode)) error {
-		return c.runSession(ctx, profile.Name, state, probe)
-	}, status: Status{State: "stopped", SavedProfile: saved}}
+	d := daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, status: Status{State: "stopped", SavedProfile: saved}}
 	if saved != "" {
 		if err := d.resumeBackground(saved); err != nil {
 			fmt.Fprintln(os.Stderr, "sbm: could not recover saved session:", err)
@@ -453,9 +482,7 @@ func foreground(ctx context.Context, c *controller, name string, ready chan<- er
 	}
 	notifications := desktopnotify.New()
 	defer notifications.Close()
-	d := &daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, run: func(ctx context.Context, profile sessionProfile, state func(string), probe func(verifiedNode)) error {
-		return c.runSession(ctx, profile.Name, state, probe)
-	}, status: Status{State: "stopped"}, foreground: true}
+	d := &daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, status: Status{State: "stopped"}, foreground: true}
 	return foregroundSession(ctx, d, name, ready)
 }
 

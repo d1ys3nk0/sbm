@@ -21,6 +21,9 @@ func TestHelpVersionAndUsageFromEntrypoint(t *testing.T) {
 		{[]string{"--version"}, 0, "sbm dev"},
 		{[]string{"not-a-command"}, 2, "invalid command or arguments"},
 		{[]string{"status", "unexpected"}, 2, "invalid command or arguments"},
+		{[]string{"servers", "unexpected"}, 2, "invalid command or arguments"},
+		{[]string{"select"}, 2, "invalid command or arguments"},
+		{[]string{"select", "server-label"}, 2, "invalid command or arguments"},
 	} {
 		out, err := exec.Command(binary, tc.args...).CombinedOutput()
 		code := 0

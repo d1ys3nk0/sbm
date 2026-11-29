@@ -97,13 +97,13 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(stdout, "Usage: sbm <command> [arguments]")
-		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, update-geoip")
+		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, servers, select, update-geoip")
 		return nil
 	}
 	if len(args) == 0 {
 		return ErrUsage
 	}
-	want := map[string]int{"subscribe": 3, "import": 3, "profiles": 1, "check": 2, "start": 2, "run": 2, "toggle": 2, "stop": 1, "status": 1, "daemon": 1, "update-geoip": 1, "install": 1, "uninstall": 1}
+	want := map[string]int{"subscribe": 3, "import": 3, "profiles": 1, "check": 2, "start": 2, "run": 2, "toggle": 2, "stop": 1, "status": 1, "servers": 1, "select": 2, "daemon": 1, "update-geoip": 1, "install": 1, "uninstall": 1}
 	n, ok := want[args[0]]
 	if args[0] == "status" && len(args) == 2 && args[1] == "--json" {
 		n = 2
@@ -115,6 +115,9 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return ErrUsage
 	}
 	if (args[0] == "start" || args[0] == "run" || args[0] == "toggle" || args[0] == "check" || args[0] == "subscribe" || args[0] == "import") && !namePattern.MatchString(args[1]) {
+		return ErrUsage
+	}
+	if args[0] == "select" && args[1] != autoServer && !serverIDPattern.MatchString(args[1]) {
 		return ErrUsage
 	}
 	if args[0] == "import" && args[2] != "-" {
@@ -162,6 +165,21 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			return err
 		}
 		return <-done
+	case "servers", "select":
+		req := Request{Action: args[0]}
+		if req.Action == "select" {
+			req.ServerID = args[1]
+		}
+		reply, err := c.request(ctx, req)
+		if err != nil {
+			return err
+		}
+		if req.Action == "servers" {
+			printServers(stdout, reply)
+		} else {
+			printServerStatus(stdout, reply.ServerStatus)
+		}
+		return nil
 	case "start", "stop", "toggle", "status":
 		request := Request{Action: args[0]}
 		if len(args) > 1 && args[0] != "status" {
@@ -175,6 +193,9 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			return json.NewEncoder(stdout).Encode(status)
 		}
 		fmt.Fprintf(stdout, "State: %s\nMode: %s\nProfile: %s\nDesired profile: %s\nHealth: %s\n", status.State, status.Mode, status.Profile, status.DesiredProfile, status.Health)
+		if args[0] == "status" {
+			printServerStatus(stdout, status.ServerStatus)
+		}
 		if status.Error != "" {
 			fmt.Fprintf(stdout, "Error: %s\n", status.Error)
 		}
@@ -261,13 +282,20 @@ func syncDir(path string) error {
 }
 
 func writeJSON(path string, value any) error {
+	_, err := replaceJSON(path, value)
+	return err
+}
+
+// replaceJSON reports whether the rename happened, even if syncing the
+// directory fails afterward.
+func replaceJSON(path string, value any) (replaced bool, err error) {
 	data, err := json.Marshal(value)
 	if err != nil {
-		return err
+		return false, err
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".sbm-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(file.Name())
 	if _, err = file.Write(data); err == nil {
@@ -277,12 +305,12 @@ func writeJSON(path string, value any) error {
 		err = closeErr
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err = os.Rename(file.Name(), path); err != nil {
-		return err
+		return false, err
 	}
-	return syncDir(filepath.Dir(path))
+	return true, syncDir(filepath.Dir(path))
 }
 
 func (c *controller) locked(fn func() error) error {
