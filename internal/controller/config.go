@@ -128,6 +128,30 @@ func (c *controller) buildPolicy(policy map[string]any, nodes []map[string]any) 
 			"listen_port": inbound.port, "users": []any{map[string]any{"username": "sbm", "password": secret}},
 		})
 	}
+	if enabled, exists := policy["macos_dns"]; exists {
+		manage, ok := enabled.(bool)
+		if !ok {
+			return nil, errors.New("macos_dns must be a boolean")
+		}
+		if manage {
+			if object(policy["dns"]) == nil {
+				return nil, errors.New("macos_dns requires a sing-box DNS policy")
+			}
+			for _, inbound := range inbounds {
+				if object(inbound)["tag"] == macOSDNSTag {
+					return nil, errors.New("macos_dns listener tag is reserved")
+				}
+			}
+			inbounds = append(inbounds, map[string]any{
+				"type": "direct", "tag": macOSDNSTag,
+				"listen": "127.0.0.1", "listen_port": macOSDNSPort,
+			})
+			route["rules"] = append([]any{
+				map[string]any{"inbound": []string{macOSDNSTag}, "action": "hijack-dns"},
+			}, array(route["rules"])...)
+		}
+		delete(policy, "macos_dns")
+	}
 	policy["inbounds"] = inbounds
 	ensureObject(policy, "experimental")["clash_api"] = map[string]any{"external_controller": fmt.Sprintf("127.0.0.1:%d", apiPort), "secret": secret}
 	uplink, err := c.bindPhysicalUplink(policy)

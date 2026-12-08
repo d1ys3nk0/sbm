@@ -48,6 +48,7 @@ type result struct {
 }
 
 type controller struct {
+	openResolver func(context.Context) (*resolverOverride, error)
 	root         string
 	bin          string
 	out          io.Writer

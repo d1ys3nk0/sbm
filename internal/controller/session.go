@@ -157,6 +157,30 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		return errors.New("Could not open private sing-box log")
 	}
 	defer log.Close()
+	manageResolver, err := macOSDNSConfigured(c.path(generation))
+	if err != nil {
+		return err
+	}
+	var resolver *resolverOverride
+	var resolverExited <-chan struct{}
+	var resolverCheck <-chan time.Time
+	if manageResolver {
+		open := c.openResolver
+		if open == nil {
+			open = c.openMacOSResolver
+		}
+		resolver, err = open(ctx)
+		if err != nil {
+			return err
+		}
+		defer resolver.close()
+		resolverExited = resolver.done
+		if resolver.check != nil {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			resolverCheck = ticker.C
+		}
+	}
 	var exited chan error
 	start := func() error {
 		if err := os.Remove(c.path("session-recovery.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -274,6 +298,12 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-resolverExited:
+			return errors.New("macOS DNS override session ended")
+		case <-resolverCheck:
+			if !resolver.check() {
+				return errors.New("macOS DNS override is no longer active")
+			}
 		case err := <-exited:
 			cmd = nil
 			return fmt.Errorf("sing-box stopped unexpectedly: %v", err)
