@@ -10,13 +10,14 @@ import (
 )
 
 type statusReply struct {
-	State          string            `json:"state"`
-	Mode           string            `json:"mode"`
-	Profile        string            `json:"profile"`
-	DesiredProfile string            `json:"desired_profile"`
-	Health         string            `json:"health"`
-	Error          string            `json:"error"`
-	Details        map[string]string `json:"details"`
+	State           string            `json:"state"`
+	Mode            string            `json:"mode"`
+	Profile         string            `json:"profile"`
+	DesiredProfile  string            `json:"desired_profile"`
+	Health          string            `json:"health"`
+	Error           string            `json:"error"`
+	Details         map[string]string `json:"details"`
+	OverrideChanged *bool             `json:"override_changed"`
 	*ServerStatus
 	Servers []server `json:"servers,omitempty"`
 }
@@ -58,6 +59,10 @@ func (c *controller) request(ctx context.Context, req Request) (statusReply, err
 		defer session.Close()
 		control.Close()
 		return statusReply{}, c.updateIdleGeoIP(ctx, false)
+	}
+	if req.Action == "route-override" && req.RouteOverride != nil {
+		changed, err := c.editStoppedRouteOverrides(ctx, *req.RouteOverride)
+		return statusReply{OverrideChanged: &changed}, err
 	}
 	if req.Action != "status" && req.Action != "stop" {
 		return statusReply{}, errors.New("Cannot contact the system SBM service")

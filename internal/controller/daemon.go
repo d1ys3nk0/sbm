@@ -17,17 +17,19 @@ import (
 )
 
 type Request struct {
-	Action   string `json:"action"`
-	Profile  string `json:"profile,omitempty"`
-	ServerID string `json:"server_id,omitempty"`
+	Action        string        `json:"action"`
+	Profile       string        `json:"profile,omitempty"`
+	ServerID      string        `json:"server_id,omitempty"`
+	RouteOverride *overrideEdit `json:"route_override,omitempty"`
 }
 
 type Status struct {
-	State        string `json:"state"`
-	Profile      string `json:"profile,omitempty"`
-	SavedProfile string `json:"saved_profile,omitempty"`
-	Error        string `json:"error,omitempty"`
-	Health       string `json:"-"`
+	State           string `json:"state"`
+	Profile         string `json:"profile,omitempty"`
+	SavedProfile    string `json:"saved_profile,omitempty"`
+	Error           string `json:"error,omitempty"`
+	Health          string `json:"-"`
+	OverrideChanged *bool
 	*ServerStatus
 	Servers []server
 }
@@ -63,16 +65,17 @@ func (s Status) MarshalJSON() ([]byte, error) {
 		health = "unknown"
 	}
 	return json.Marshal(struct {
-		State          string            `json:"state"`
-		Mode           string            `json:"mode"`
-		Profile        string            `json:"profile"`
-		DesiredProfile string            `json:"desired_profile"`
-		Health         string            `json:"health"`
-		Error          string            `json:"error"`
-		Details        map[string]string `json:"details"`
+		State           string            `json:"state"`
+		Mode            string            `json:"mode"`
+		Profile         string            `json:"profile"`
+		DesiredProfile  string            `json:"desired_profile"`
+		Health          string            `json:"health"`
+		Error           string            `json:"error"`
+		Details         map[string]string `json:"details"`
+		OverrideChanged *bool             `json:"override_changed,omitempty"`
 		*ServerStatus
 		Servers []server `json:"servers,omitempty"`
-	}{state, mode, s.Profile, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.ServerStatus, s.Servers})
+	}{state, mode, s.Profile, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.OverrideChanged, s.ServerStatus, s.Servers})
 }
 
 type sessionProfile struct{ Name string }
@@ -207,7 +210,7 @@ func (d *daemon) launch(name string, persistent bool) <-chan struct{} {
 			if d.run != nil {
 				err = d.run(ctx, profile, reportState, reportNode)
 			} else {
-				control := &serverControl{requests: make(chan serverRequest), done: make(chan struct{})}
+				control := &serverControl{requests: make(chan serverRequest), overrides: make(chan routeOverrideRequest), done: make(chan struct{})}
 				d.mu.Lock()
 				d.servers = control
 				d.mu.Unlock()
@@ -276,6 +279,10 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 		return Status{}, nil, d.ctx.Err()
 	}
 	current := d.snapshot()
+	if req.Action == "route-override" {
+		changed, err := d.handleRouteOverride(req.RouteOverride)
+		return Status{OverrideChanged: &changed}, nil, err
+	}
 
 	if d.foreground && (req.Action == "start" || req.Action == "toggle" && (current.Profile == "" || current.State == "stopped" || current.State == "failed" || current.State == "authentication-required")) {
 		return Status{}, nil, fmt.Errorf("foreground session is ending; retry the command")

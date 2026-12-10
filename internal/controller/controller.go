@@ -98,8 +98,9 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(stdout, "Usage: sbm <command> [arguments]")
-		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, servers, select, probe, update-geoip")
+		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, servers, select, probe, direct, proxy, update-geoip")
 		fmt.Fprintln(stdout, "Route probe: sbm probe <domain-or-ip> [--port <port>]")
+		fmt.Fprintln(stdout, "Route overrides: sbm direct|proxy list | add <entry> | del <entry>")
 		return nil
 	}
 	if len(args) == 0 {
@@ -115,6 +116,21 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			return err
 		}
 		n = len(args)
+	}
+	var edit overrideEdit
+	if args[0] == "direct" || args[0] == "proxy" {
+		if len(args) == 2 && args[1] == "list" {
+			edit = overrideEdit{List: args[0], Operation: "list"}
+		} else if len(args) == 3 {
+			var err error
+			edit, err = (overrideEdit{args[0], args[1], args[2]}).validate()
+			if err != nil {
+				return err
+			}
+		} else {
+			return ErrUsage
+		}
+		n, ok = len(args), true
 	}
 	if args[0] == "status" && len(args) == 2 && args[1] == "--json" {
 		n = 2
@@ -161,11 +177,20 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return c.profiles()
 	case "check":
 		return c.check(args[1])
+	case "direct", "proxy":
+		return c.routeOverrideCommand(ctx, edit)
 	case "probe":
 		if err := CheckRoot(c.root); err != nil {
 			return err
 		}
-		return c.probeRoute(ctx, target, fmt.Sprintf("http://127.0.0.1:%d", apiPort))
+		probeCtx, cancel := context.WithTimeout(ctx, routeProbeTimeout)
+		defer cancel()
+		lock, err := lockFile(probeCtx, c.path(routeActivationLock), true)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		return c.probeRoute(probeCtx, target, fmt.Sprintf("http://127.0.0.1:%d", apiPort))
 	case "daemon":
 		return serveDaemon(ctx, c)
 	case "run":
@@ -430,7 +455,11 @@ func (c *controller) check(name string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := c.publish(name, config, true); err != nil {
+		lists, err := c.readRouteOverrides()
+		if err != nil {
+			return err
+		}
+		if _, err := c.publish(name, withRouteOverrides(config, lists), true); err != nil {
 			return err
 		}
 		fmt.Fprintf(c.out, "Validated %d nodes with the system policy\n", len(profile.Nodes))
@@ -447,6 +476,10 @@ func (c *controller) prepare(name string, launch bool) error {
 }
 
 func (c *controller) prepareContext(ctx context.Context, name string, launch bool) error {
+	return c.prepareSessionContext(ctx, name, launch, nil)
+}
+
+func (c *controller) prepareSessionContext(ctx context.Context, name string, launch bool, sessionBase *map[string]any) error {
 	path, err := c.sourcePath(name)
 	if err != nil {
 		return err
@@ -487,12 +520,20 @@ func (c *controller) prepareContext(ctx context.Context, name string, launch boo
 		if err != nil {
 			return err
 		}
+		lists, err := c.readRouteOverrides()
+		if err != nil {
+			return err
+		}
 		buildAndPublish := func(profile savedProfile) (string, error) {
 			config, err := c.buildProfile(profile)
 			if err != nil {
 				return "", err
 			}
-			return c.publish(name, config, false)
+			generation, err := c.publish(name, withRouteOverrides(config, lists), false)
+			if err == nil && sessionBase != nil {
+				*sessionBase = config
+			}
+			return generation, err
 		}
 		generation, err := buildAndPublish(snapshot)
 		if err != nil && refreshed {
@@ -535,6 +576,14 @@ func (c *controller) stop() error {
 }
 
 func (c *controller) publish(name string, config map[string]any, checkOnly bool) (string, error) {
+	generation, err := c.stageGeneration(name, config, checkOnly)
+	if err != nil || checkOnly {
+		return generation, err
+	}
+	return generation, c.setActiveGeneration(generation)
+}
+
+func (c *controller) stageGeneration(name string, config map[string]any, checkOnly bool) (string, error) {
 	dir, err := os.MkdirTemp(c.root, "candidate-")
 	if err != nil {
 		return "", err
@@ -550,16 +599,27 @@ func (c *controller) publish(name string, config map[string]any, checkOnly bool)
 	if checkOnly {
 		return "", nil
 	}
-	generation := name + "." + strconv.FormatInt(c.now().UnixNano(), 10) + ".json"
-	if err := os.Rename(candidate, c.path(generation)); err != nil {
-		return "", err
+	for timestamp := c.now().UnixNano(); ; timestamp++ {
+		generation := name + "." + strconv.FormatInt(timestamp, 10) + ".json"
+		err := os.Link(candidate, c.path(generation))
+		if !errors.Is(err, os.ErrExist) {
+			return generation, err
+		}
 	}
+}
+
+func (c *controller) setActiveGeneration(generation string) error {
+	dir, err := os.MkdirTemp(c.root, "active-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
 	link := filepath.Join(dir, "active")
 	if err := os.Symlink(generation, link); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Rename(link, c.path("active.json")); err != nil {
-		return "", err
+		return err
 	}
-	return generation, syncDir(c.root)
+	return syncDir(c.root)
 }

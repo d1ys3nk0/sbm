@@ -39,9 +39,10 @@ type serverSnapshot struct {
 // Each worker attempt has its own channel. A request waiting for an old
 // worker cannot be received by a replacement, even for the same profile.
 type serverControl struct {
-	requests chan serverRequest
-	done     chan struct{}
-	snapshot atomic.Pointer[serverSnapshot]
+	requests  chan serverRequest
+	overrides chan routeOverrideRequest
+	done      chan struct{}
+	snapshot  atomic.Pointer[serverSnapshot]
 }
 
 type serverRequest struct {

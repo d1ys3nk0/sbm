@@ -250,7 +250,7 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 		}
 	}()
 	socket := "control.sock"
-	solicit := func(action, id string) statusReply {
+	send := func(req Request) statusReply {
 		t.Helper()
 		client, err := net.Dial("unix", c.path(socket))
 		if err != nil {
@@ -258,7 +258,7 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 		}
 		defer client.Close()
 		client.SetDeadline(time.Now().Add(5 * time.Second))
-		if err := json.NewEncoder(client).Encode(Request{Action: action, ServerID: id}); err != nil {
+		if err := json.NewEncoder(client).Encode(req); err != nil {
 			t.Fatal(err)
 		}
 		var reply statusReply
@@ -266,6 +266,30 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		return reply
+	}
+	solicit := func(action, id string) statusReply {
+		t.Helper()
+		return send(Request{Action: action, ServerID: id})
+	}
+	assertOverride := func(operation string, present bool) {
+		t.Helper()
+		previous, _ := c.active()
+		reply := send(Request{Action: "route-override", RouteOverride: &overrideEdit{"proxy", operation, "51.250.106.204"}})
+		if reply.Error != "" || reply.OverrideChanged == nil || !*reply.OverrideChanged {
+			t.Fatalf("route override %s: %+v", operation, reply)
+		}
+		generation, err := c.active()
+		if err != nil || generation == previous || generation == "" {
+			t.Fatalf("route override did not switch generation: %q, %v", generation, err)
+		}
+		var config map[string]any
+		if err := readJSON(c.path(generation), &config); err != nil {
+			t.Fatal(err)
+		}
+		rules, _ := json.Marshal(object(config["route"])["rules"])
+		if actual := strings.Contains(string(rules), "51.250.106.204/32"); actual != present {
+			t.Fatalf("route override was not applied before its reply: %s", rules)
+		}
 	}
 	startBackground := func() {
 		t.Helper()
@@ -335,6 +359,8 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 	if reply := waitStatus("manual", secondServerID, ""); reply.Health != "healthy" {
 		t.Fatalf("post-GeoIP health: %+v", reply)
 	}
+	assertOverride("add", true)
+	waitStatus("manual", secondServerID, "")
 	stop()
 	select {
 	case err := <-foregroundDone:
@@ -353,6 +379,8 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 	if reply := waitStatus("manual", secondServerID, ""); reply.Mode != "background" || reply.PinnedServer.Label != "Renamed" {
 		t.Fatalf("restarted status: %+v, %+v", reply, reply.ServerStatus)
 	}
+	assertOverride("del", false)
+	waitStatus("manual", secondServerID, "")
 	stop()
 
 	c.fetchContext = func(context.Context, string, string) (inputs.Snapshot, error) {

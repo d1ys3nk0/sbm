@@ -62,7 +62,8 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		}
 		fmt.Fprintln(c.errOut, "SBM GeoIP startup check failed")
 	}
-	if err := c.prepareContext(ctx, name, false); err != nil {
+	var base map[string]any
+	if err := c.prepareSessionContext(ctx, name, false, &base); err != nil {
 		return err
 	}
 	// A subscription refresh can replace the labels alongside the saved nodes.
@@ -182,13 +183,7 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		}
 	}
 	var exited chan error
-	start := func() error {
-		if err := os.Remove(c.path("session-recovery.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := syncDir(c.root); err != nil {
-			return err
-		}
+	start := func(generation string) error {
 		cmd = exec.Command(c.bin, "run", "-c", c.path(generation))
 		cmd.Stdout, cmd.Stderr = log, log
 		if err := cmd.Start(); err != nil {
@@ -218,7 +213,7 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 			retErr = errors.Join(retErr, errSessionCleanup, err)
 		}
 	}()
-	if err := start(); err != nil {
+	if err := start(generation); err != nil {
 		return err
 	}
 	// Finish checks through the same status and notification path for timer
@@ -262,7 +257,7 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := start(); err != nil {
+		if err := start(generation); err != nil {
 			return err
 		}
 		state("running")
@@ -286,6 +281,10 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		return c.updateGeoIP(ctx, scheduled, profile.Policy, activate)
 	}
 
+	var overrideRequests <-chan routeOverrideRequest
+	if control != nil {
+		overrideRequests = control.overrides
+	}
 	state("running")
 	if selection != nil {
 		selection.publish("", "")
@@ -329,6 +328,62 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 			request.reply <- serverResponse{status: &control.snapshot.Load().ServerStatus, err: err}
 			if errors.Is(err, errServerSelectionUncertain) {
 				return err
+			}
+		case request := <-overrideRequests:
+			var previousNode string
+			switchGeneration := func(restartCtx context.Context, next string) error {
+				if previousNode == "" {
+					if next == generation {
+						// The attempted update stopped before touching the child.
+						return nil
+					}
+					var err error
+					previousNode, err = c.currentNode(proxy)
+					if err != nil {
+						return err
+					}
+					state("connecting")
+				}
+				if err := stop(); err != nil {
+					return err
+				}
+				if err := start(next); err != nil {
+					return err
+				}
+				readyCtx, cancel := context.WithTimeout(restartCtx, 8*time.Second)
+				defer cancel()
+				for readyCtx.Err() == nil {
+					select {
+					case <-exited:
+						cmd = nil
+						return errors.New("sing-box exited during route activation")
+					default:
+					}
+					if current, err := c.currentNode(proxy); err == nil {
+						if current == previousNode && c.routeInboundsReady(manageResolver) {
+							return nil
+						}
+						if current != previousNode {
+							if err := c.selectNode(proxy.Secret, proxy.Traffic, previousNode); err != nil {
+								return err
+							}
+						}
+					}
+					pause(readyCtx, 100*time.Millisecond)
+				}
+				return errors.New("Could not verify the restarted sing-box session")
+			}
+			next, err := c.editActiveRouteOverrides(ctx, name, generation, base, request.edit, switchGeneration)
+			if next != "" {
+				generation = next
+			}
+			if previousNode != "" && !errors.Is(err, errRouteOverrideRestore) {
+				state("running")
+				ticker.Reset(0)
+			}
+			request.reply <- routeOverrideResponse{changed: next != "", err: err}
+			if errors.Is(err, errRouteOverrideRestore) {
+				return errors.Join(errSessionCleanup, err)
 			}
 		case reply := <-c.geoipUpdates:
 			err := update(false)

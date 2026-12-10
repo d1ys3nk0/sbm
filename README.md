@@ -57,6 +57,24 @@ sudo sbm probe 194.87.104.177 --port 32123
 
 A route verdict describes outbound selection independently of destination reachability. If sing-box does not record the connection, for example when it bypasses the tunnel, is rejected before tracking or closes too quickly to observe, the command reports that the route could not be determined.
 
+### Override a destination route
+
+```sh
+sudo sbm proxy add 51.250.106.204
+sudo sbm probe 51.250.106.204
+sudo sbm proxy del 51.250.106.204
+sudo sbm proxy list
+
+sudo sbm direct add 192.168.0.0/16
+sudo sbm direct add example.com
+sudo sbm direct del example.com
+sudo sbm direct list
+```
+
+Both lists accept IP addresses, CIDR subnets and ASCII domain names, including Punycode. The lists are shared by all profiles and take precedence over profile routing rules. A domain entry covers the domain and its subdomains. The most specific domain wins when the hostname is available. Otherwise, the longest matching IP prefix wins. For example, an explicit proxy IP can take precedence over a direct subnet. Equivalent entries cannot appear on both lists. Adding an existing entry or deleting an absent entry leaves the current session running.
+
+An edit to a running session completes after the new rules are active. Restarting the managed sing-box process can briefly interrupt connections. Removing an entry restores the result of the remaining overrides and the profile policy. While SBM is stopped, edits are saved for the next start. The system service must support the new commands even when using a user-local build of the CLI.
+
 ## macOS notifications
 
 SBM posts macOS notifications when a session connects, loses its verified connection, recovers, disconnects, or switches nodes. A switch shows the previous and current node, and a recovery shows both when the node changed.
