@@ -98,14 +98,24 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(stdout, "Usage: sbm <command> [arguments]")
-		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, servers, select, update-geoip")
+		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, servers, select, probe, update-geoip")
+		fmt.Fprintln(stdout, "Route probe: sbm probe <domain-or-ip> [--port <port>]")
 		return nil
 	}
 	if len(args) == 0 {
 		return ErrUsage
 	}
-	want := map[string]int{"subscribe": 3, "import": 3, "profiles": 1, "check": 2, "start": 2, "run": 2, "toggle": 2, "stop": 1, "status": 1, "servers": 1, "select": 2, "daemon": 1, "update-geoip": 1, "install": 1, "uninstall": 1}
+	want := map[string]int{"subscribe": 3, "import": 3, "profiles": 1, "check": 2, "start": 2, "run": 2, "toggle": 2, "stop": 1, "status": 1, "servers": 1, "select": 2, "daemon": 1, "update-geoip": 1, "install": 1, "uninstall": 1, "probe": 2}
 	n, ok := want[args[0]]
+	var target probeTarget
+	if args[0] == "probe" {
+		var err error
+		target, err = parseProbeTarget(args[1:])
+		if err != nil {
+			return err
+		}
+		n = len(args)
+	}
 	if args[0] == "status" && len(args) == 2 && args[1] == "--json" {
 		n = 2
 	}
@@ -151,6 +161,11 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return c.profiles()
 	case "check":
 		return c.check(args[1])
+	case "probe":
+		if err := CheckRoot(c.root); err != nil {
+			return err
+		}
+		return c.probeRoute(ctx, target, fmt.Sprintf("http://127.0.0.1:%d", apiPort))
 	case "daemon":
 		return serveDaemon(ctx, c)
 	case "run":

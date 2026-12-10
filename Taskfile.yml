@@ -1,0 +1,10 @@
+---
+
+version: '3'
+
+tasks:
+  go:install:
+    desc: Build and install SBM into ~/.go/bin
+    cmds:
+      - sh scripts/build-app.sh
+      - GOBIN="$HOME/.go/bin" go install ./cmd/sbm

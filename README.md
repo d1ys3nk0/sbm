@@ -45,6 +45,18 @@ Use `servers` during a foreground or background subscription session to list ser
 
 If the requested server fails its download check, SBM keeps the previous selection. If a pinned server later goes offline, SBM retries it and blocks proxied traffic until it recovers or you change the selection. If a subscription refresh removes the server, the pin stays in place and status reports that the server is missing. Choose another listed server or use `select --auto` to resume automatic failover. Direct routes continue to follow the existing routing policy.
 
+### Probe a destination route
+
+```sh
+sudo sbm probe 51.250.106.204
+sudo sbm probe chatgpt.com
+sudo sbm probe 194.87.104.177 --port 32123
+```
+
+`probe` opens one TCP connection through the Mac's normal network path and reports the route observed by the active SBM session. It prints the destination address and port, profile, outbound chain and matched rule. The default port is 443. For a hostname, SBM tests the first address returned by the system resolver and sends the TLS server name on port 443. Other ports use a TCP connection without application data.
+
+A route verdict describes outbound selection independently of destination reachability. If sing-box does not record the connection, for example when it bypasses the tunnel, is rejected before tracking or closes too quickly to observe, the command reports that the route could not be determined.
+
 ## macOS notifications
 
 SBM posts macOS notifications when a session connects, loses its verified connection, recovers, disconnects, or switches nodes. A switch shows the previous and current node, and a recovery shows both when the node changed.
@@ -60,5 +72,7 @@ In System Settings → Notifications, select **SBM** to enable banners and Notif
 ## Development and releases
 
 On macOS, `sh scripts/build-app.sh` builds the universal desktop app at `app/build/SBM.app`. To build an installable CLI from source, run the same command before building the Go executable so it embeds the signed app. Normal Go tests can run without building the notifier.
+
+`task go:install` builds the notifier and installs the development CLI to `~/.go/bin/sbm`. Run it as your user. Use `sudo "$HOME/.go/bin/sbm" probe chatgpt.com` to invoke that binary with access to the running session.
 
 Install Go 1.27.4 and run `go test -race ./...` and `go vet ./...`. A canonical version tag triggers the release workflow, which publishes Apple Silicon and Intel macOS archives and `checksums.txt` after checks pass.
