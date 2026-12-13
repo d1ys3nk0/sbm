@@ -50,6 +50,8 @@ type result struct {
 type controller struct {
 	openResolver func(context.Context) (*resolverOverride, error)
 	root         string
+	configRoot   string
+	policyName   string
 	bin          string
 	out          io.Writer
 	errOut       io.Writer
@@ -96,9 +98,21 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 }
 
 func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	return mainContext(ctx, args, stdin, stdout, func() (*controller, error) {
+		if os.Geteuid() != 0 {
+			return nil, errors.New("Run SBM with sudo")
+		}
+		syscall.Umask(0077)
+		return &controller{root: defaultRoot, configRoot: "/etc/sbm", bin: defaultBinary(), out: stdout, errOut: stderr, runCommand: command, fetch: inputs.FetchSubscription, geoipUpdates: make(chan chan error), fetchContext: inputs.FetchSubscriptionContext, now: time.Now}, nil
+	})
+}
+
+func mainContext(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, setup func() (*controller, error)) error {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(stdout, "Usage: sbm <command> [arguments]")
-		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, check, start, run, stop, toggle, status, servers, select, probe, direct, proxy, update-geoip")
+		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, policies, check, start, run, stop, toggle, status, servers, select, probe, direct, proxy, update-geoip")
+		fmt.Fprintln(stdout, "Session selection: sbm start|run|toggle|check [-o NAME] [-p NAME]")
+		fmt.Fprintln(stdout, "Install: sbm install [--dry-run] [--rename-subscription OLD NEW]")
 		fmt.Fprintln(stdout, "Route probe: sbm probe <domain-or-ip> [--port <port>]")
 		fmt.Fprintln(stdout, "Route overrides: sbm direct|proxy list | add <entry> | del <entry>")
 		return nil
@@ -106,8 +120,18 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if len(args) == 0 {
 		return ErrUsage
 	}
-	want := map[string]int{"subscribe": 3, "import": 3, "profiles": 1, "check": 2, "start": 2, "run": 2, "toggle": 2, "stop": 1, "status": 1, "servers": 1, "select": 2, "daemon": 1, "update-geoip": 1, "install": 1, "uninstall": 1, "probe": 2}
+	want := map[string]int{"subscribe": 3, "import": 3, "profiles": 1, "policies": 1, "check": 2, "start": 2, "run": 2, "toggle": 2, "stop": 1, "status": 1, "servers": 1, "select": 2, "daemon": 1, "update-geoip": 1, "install": 1, "uninstall": 1, "probe": 2}
 	n, ok := want[args[0]]
+	var selection pair
+	switch args[0] {
+	case "start", "run", "toggle", "check":
+		var err error
+		selection, err = parsePair(args[1:])
+		if err != nil {
+			return err
+		}
+		n = len(args)
+	}
 	var target probeTarget
 	if args[0] == "probe" {
 		var err error
@@ -135,13 +159,35 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if args[0] == "status" && len(args) == 2 && args[1] == "--json" {
 		n = 2
 	}
-	if args[0] == "install" && len(args) == 2 && args[1] == "--dry-run" {
-		n = 2
+	var dryRun bool
+	var migrateFrom, migrateTo string
+	if args[0] == "install" {
+		n = len(args)
+		for index := 1; index < len(args); index++ {
+			switch args[index] {
+			case "--dry-run":
+				if dryRun {
+					return ErrUsage
+				}
+				dryRun = true
+			case "--rename-subscription":
+				if migrateFrom != "" || index+2 >= len(args) {
+					return ErrUsage
+				}
+				migrateFrom, migrateTo = args[index+1], args[index+2]
+				if !namePattern.MatchString(migrateFrom) || !namePattern.MatchString(migrateTo) {
+					return ErrUsage
+				}
+				index += 2
+			default:
+				return ErrUsage
+			}
+		}
 	}
 	if !ok || len(args) != n {
 		return ErrUsage
 	}
-	if (args[0] == "start" || args[0] == "run" || args[0] == "toggle" || args[0] == "check" || args[0] == "subscribe" || args[0] == "import") && !namePattern.MatchString(args[1]) {
+	if (args[0] == "subscribe" || args[0] == "import") && !namePattern.MatchString(args[1]) {
 		return ErrUsage
 	}
 	if args[0] == "select" && args[1] != autoServer && !serverIDPattern.MatchString(args[1]) {
@@ -150,15 +196,14 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	if args[0] == "import" && args[2] != "-" {
 		return ErrUsage
 	}
-	if os.Geteuid() != 0 {
-		return errors.New("Run SBM with sudo")
-	}
-	syscall.Umask(0077)
-	c := &controller{root: defaultRoot, bin: defaultBinary(), out: stdout, errOut: stderr, runCommand: command, fetch: inputs.FetchSubscription, geoipUpdates: make(chan chan error), fetchContext: func(ctx context.Context, source, bin string) (inputs.Snapshot, error) {
-		return inputs.FetchSubscriptionIn(ctx, source, bin, defaultRoot)
-	}, now: time.Now}
-	if err := c.configureBinary(); err != nil {
+	c, err := setup()
+	if err != nil {
 		return err
+	}
+	if args[0] != "stop" && args[0] != "status" && args[0] != "install" {
+		if err := c.configureBinary(); err != nil {
+			return err
+		}
 	}
 	switch args[0] {
 	case "subscribe":
@@ -175,8 +220,15 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return c.importProfile(args[1], stdin)
 	case "profiles":
 		return c.profiles()
+	case "policies":
+		return c.listDefinitions("policies")
 	case "check":
-		return c.check(args[1])
+		selection, err := c.resolvePair(selection)
+		if err != nil {
+			return err
+		}
+		c.policyName = selection.Policy
+		return c.validatePair(ctx, selection.Profile, false)
 	case "direct", "proxy":
 		return c.routeOverrideCommand(ctx, edit)
 	case "probe":
@@ -199,7 +251,7 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			return err
 		}
 		ready, done := make(chan error, 1), make(chan error, 1)
-		go func() { done <- foreground(ctx, c, args[1], ready) }()
+		go func() { done <- foreground(ctx, c, selection.Profile, ready, selection.Policy) }()
 		err = <-ready
 		control.Close()
 		if err != nil {
@@ -223,9 +275,7 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return nil
 	case "start", "stop", "toggle", "status":
 		request := Request{Action: args[0]}
-		if len(args) > 1 && args[0] != "status" {
-			request.Profile = args[1]
-		}
+		request.Profile, request.Policy = selection.Profile, selection.Policy
 		status, err := c.request(ctx, request)
 		if err != nil {
 			return err
@@ -233,7 +283,7 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		if args[0] == "status" && len(args) == 2 {
 			return json.NewEncoder(stdout).Encode(status)
 		}
-		fmt.Fprintf(stdout, "State: %s\nMode: %s\nProfile: %s\nDesired profile: %s\nHealth: %s\n", status.State, status.Mode, status.Profile, status.DesiredProfile, status.Health)
+		fmt.Fprintf(stdout, "State: %s\nMode: %s\nProfile: %s\nPolicy: %s\nDesired profile: %s\nDesired policy: %s\nLast profile: %s\nLast policy: %s\nHealth: %s\n", status.State, status.Mode, status.Profile, status.Policy, status.DesiredProfile, status.DesiredPolicy, status.LastProfile, status.LastPolicy, status.Health)
 		if args[0] == "status" {
 			printServerStatus(stdout, status.ServerStatus)
 		}
@@ -245,7 +295,7 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		_, err := c.request(ctx, Request{Action: "update-geoip"})
 		return err
 	case "install":
-		result, err := InstallResult(ctx, len(args) == 2)
+		result, err := installResultWithMigration(ctx, dryRun, migrateFrom, migrateTo)
 		if err == nil {
 			fmt.Fprintln(stdout, result)
 		}
@@ -266,7 +316,12 @@ func MainContext(ctx context.Context, args []string, stdin io.Reader, stdout, st
 func (c *controller) path(name string) string { return filepath.Join(c.root, name) }
 
 func (c *controller) configureBinary() error {
-	path := c.path("sing-box-bin.json")
+	if c.configRoot != "" {
+		if err := privateDir(c.configRoot); err != nil {
+			return err
+		}
+	}
+	path := c.configPath("sing-box-bin.json")
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -287,12 +342,16 @@ func (c *controller) configureBinary() error {
 }
 
 func readJSON(path string, value any) error {
+	return readJSONWithLinks(path, value, false)
+}
+
+func readJSONWithLinks(path string, value any, staged bool) error {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != uint32(os.Geteuid()) || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+	if !ok || stat.Uid != uint32(os.Geteuid()) || (!staged && stat.Nlink != 1 || staged && stat.Nlink != 2) || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
 		return fmt.Errorf("Unsafe state file %s", filepath.Base(path))
 	}
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
@@ -330,7 +389,7 @@ func writeJSON(path string, value any) error {
 // replaceJSON reports whether the rename happened, even if syncing the
 // directory fails afterward.
 func replaceJSON(path string, value any) (replaced bool, err error) {
-	data, err := json.Marshal(value)
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return false, err
 	}
@@ -339,7 +398,7 @@ func replaceJSON(path string, value any) (replaced bool, err error) {
 		return false, err
 	}
 	defer os.Remove(file.Name())
-	if _, err = file.Write(data); err == nil {
+	if _, err = file.Write(append(data, '\n')); err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
@@ -355,15 +414,17 @@ func replaceJSON(path string, value any) (replaced bool, err error) {
 }
 
 func (c *controller) locked(fn func() error) error {
-	f, err := os.OpenFile(c.path("operation.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return errors.New("Could not open SBM operation lock")
+	if c.configRoot != "" {
+		if err := privateDir(c.root); err != nil {
+			return err
+		}
 	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	f, err := lockFile(context.Background(), c.path("operation.lock"), true)
+	if err != nil {
 		return errors.New("Could not acquire SBM operation lock")
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer f.Close()
+
 	return fn()
 }
 
@@ -371,7 +432,7 @@ func (c *controller) sourcePath(name string) (string, error) {
 	if !namePattern.MatchString(name) {
 		return "", errors.New("Use a lowercase subscription name, up to 64 characters")
 	}
-	return c.path(filepath.Join("profiles", name+".json")), nil
+	return c.definitionPath("profiles", name)
 }
 
 func (c *controller) active() (string, error) {
@@ -386,6 +447,9 @@ func (c *controller) active() (string, error) {
 }
 
 func (c *controller) subscribe(name, url string) error {
+	if c.configRoot != "" {
+		return c.subscribeDefinition(name, url)
+	}
 	path, err := c.sourcePath(name)
 	if err != nil {
 		return err
@@ -430,6 +494,9 @@ func (c *controller) subscribe(name, url string) error {
 }
 
 func (c *controller) profiles() error {
+	if c.configRoot != "" {
+		return c.listDefinitions("profiles")
+	}
 	paths, err := filepath.Glob(c.path("profiles/*.json"))
 	if err != nil {
 		return err
@@ -442,14 +509,31 @@ func (c *controller) profiles() error {
 }
 
 func (c *controller) check(name string) error {
+	return c.validatePair(context.Background(), name, false)
+}
+
+func (c *controller) validatePair(ctx context.Context, name string, cacheBootstrap bool) error {
+	if c.configRoot != "" {
+		if err := privateDir(c.root); err != nil {
+			return err
+		}
+	}
 	path, err := c.sourcePath(name)
 	if err != nil {
 		return err
 	}
-	return c.locked(func() error {
+	validate := func() error {
 		var profile savedProfile
-		if err := readJSON(path, &profile); err != nil {
+		if err := c.readProfile(path, &profile); err != nil {
 			return errors.New("Unknown or invalid profile")
+		}
+		bootstrap := profile.URL != "" && len(profile.Nodes) == 0
+		if bootstrap {
+			snapshot, err := c.fetchSnapshot(ctx, profile.URL)
+			if err != nil {
+				return err
+			}
+			profile.Snapshot = snapshot
 		}
 		config, err := c.buildProfile(profile)
 		if err != nil {
@@ -462,9 +546,27 @@ func (c *controller) check(name string) error {
 		if _, err := c.publish(name, withRouteOverrides(config, lists), true); err != nil {
 			return err
 		}
-		fmt.Fprintf(c.out, "Validated %d nodes with the system policy\n", len(profile.Nodes))
+		if bootstrap && cacheBootstrap {
+			if err := c.locked(func() error {
+				var current savedProfile
+				if err := c.readProfile(path, &current); err != nil || current.URL != profile.URL {
+					return errors.New("Subscription changed during validation. Retry connect")
+				}
+				if len(current.Nodes) != 0 {
+					return nil
+				}
+				return c.saveSnapshot(name, profile)
+			}); err != nil {
+				return err
+			}
+		}
+		fmt.Fprintf(c.out, "Validated %d nodes with the selected policy\n", len(profile.Nodes))
 		return nil
-	})
+	}
+	if c.configRoot != "" {
+		return validate()
+	}
+	return c.locked(validate)
 }
 
 func (c *controller) connect(name string) error {
@@ -485,25 +587,21 @@ func (c *controller) prepareSessionContext(ctx context.Context, name string, lau
 		return err
 	}
 	var old savedProfile
-	if err := readJSON(path, &old); err != nil {
+	if err := c.readProfile(path, &old); err != nil {
 		return errors.New("Unknown or invalid profile")
 	}
 	snapshot := old
 	refreshed := false
-	if old.Policy == nil {
-		var updated inputs.Snapshot
-		var fetchErr error
-		if c.fetchContext != nil {
-			updated, fetchErr = c.fetchContext(ctx, old.URL, c.bin)
-		} else {
-			updated, fetchErr = c.fetch(old.URL, c.bin)
-		}
+	if old.URL != "" {
+		updated, fetchErr := c.fetchSnapshot(ctx, old.URL)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		refreshed = fetchErr == nil
 		if refreshed {
 			snapshot.Snapshot = updated
+		} else if len(old.Nodes) == 0 {
+			return fetchErr
 		} else {
 			fmt.Fprintln(c.errOut, "Using the last saved subscription")
 		}
@@ -513,7 +611,7 @@ func (c *controller) prepareSessionContext(ctx context.Context, name string, lau
 			return ctx.Err()
 		}
 		var current savedProfile
-		if readJSON(path, &current) != nil || !reflect.DeepEqual(current, old) {
+		if c.readProfile(path, &current) != nil || !reflect.DeepEqual(current, old) {
 			return errors.New("Subscription changed during refresh. Retry connect")
 		}
 		previous, err := c.active()
@@ -524,29 +622,37 @@ func (c *controller) prepareSessionContext(ctx context.Context, name string, lau
 		if err != nil {
 			return err
 		}
-		buildAndPublish := func(profile savedProfile) (string, error) {
+		buildAndStage := func(profile savedProfile) (string, map[string]any, error) {
 			config, err := c.buildProfile(profile)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
-			generation, err := c.publish(name, withRouteOverrides(config, lists), false)
-			if err == nil && sessionBase != nil {
-				*sessionBase = config
-			}
-			return generation, err
+			generation, err := c.stageGeneration(name, withRouteOverrides(config, lists), false)
+			return generation, config, err
 		}
-		generation, err := buildAndPublish(snapshot)
-		if err != nil && refreshed {
+		generation, config, err := buildAndStage(snapshot)
+		if err != nil && refreshed && len(old.Nodes) != 0 {
 			snapshot = old
-			generation, err = buildAndPublish(old)
+			refreshed = false
+			generation, config, err = buildAndStage(old)
 			fmt.Fprintln(c.errOut, "Updated nodes failed validation. Using the last saved subscription")
 		}
 		if err != nil {
 			return err
 		}
-		if err := writeJSON(path, snapshot); err != nil {
+		if refreshed && snapshot.URL != "" {
+			if err := c.saveSnapshot(name, snapshot); err != nil {
+				_ = os.Remove(c.path(generation))
+				return err
+			}
+		}
+		if err := c.setActiveGeneration(generation); err != nil {
 			return err
 		}
+		if sessionBase != nil {
+			*sessionBase = config
+		}
+
 		if launch {
 			if err := c.reconcile(generation, previous != generation); err != nil {
 				return err
@@ -584,7 +690,11 @@ func (c *controller) publish(name string, config map[string]any, checkOnly bool)
 }
 
 func (c *controller) stageGeneration(name string, config map[string]any, checkOnly bool) (string, error) {
-	dir, err := os.MkdirTemp(c.root, "candidate-")
+	parent := c.root
+	if checkOnly {
+		parent = ""
+	}
+	dir, err := os.MkdirTemp(parent, "candidate-")
 	if err != nil {
 		return "", err
 	}

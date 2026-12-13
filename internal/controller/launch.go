@@ -71,7 +71,7 @@ type tailPrefs struct {
 
 func (c *controller) tailscale(enabled bool) error {
 	var executable string
-	if err := readJSON(c.path("tailscale-cli.json"), &executable); errors.Is(err, os.ErrNotExist) {
+	if err := readJSON(c.configPath("tailscale-cli.json"), &executable); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return errors.New("Invalid Tailscale CLI configuration")

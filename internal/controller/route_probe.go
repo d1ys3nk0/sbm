@@ -157,6 +157,15 @@ func (c *controller) probeRoute(ctx context.Context, target probeTarget, apiURL 
 	slices.Reverse(flow.Chains)
 	_, err = fmt.Fprintf(c.out, "Route: %s\nTarget: %s\nDestination: %s (TCP)\nProfile: %s\nOutbound: %s\n",
 		verdict, target.host, destination, profile, strings.Join(flow.Chains, " -> "))
+	if err == nil && c.configRoot != "" {
+		saved, e := readPreferences(c.root)
+		if e != nil {
+			return e
+		}
+		if saved.Profile == profile {
+			_, err = fmt.Fprintf(c.out, "Policy: %s\n", saved.Policy)
+		}
+	}
 	if err == nil && flow.Rule != "" {
 		_, err = fmt.Fprintf(c.out, "Rule: %s\n", flow.Rule)
 	}

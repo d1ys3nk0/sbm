@@ -60,7 +60,7 @@ func (c *controller) physicalUplink() (uplinkState, error) {
 
 func (c *controller) configuredUplink() (uplinkState, error) {
 	var enabled bool
-	if err := readJSON(c.path("physical-uplink.json"), &enabled); errors.Is(err, os.ErrNotExist) {
+	if err := readJSON(c.configPath("physical-uplink.json"), &enabled); errors.Is(err, os.ErrNotExist) {
 		return uplinkState{}, nil
 	} else if err != nil {
 		return uplinkState{}, errors.New("Invalid physical uplink configuration")

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 const serviceLabel = "io.github.d1ys3nk0.sbm"
 
 type installation struct {
+	configDir, migrationFrom, migrationTo                                 string
 	notificationBundle                                                    func() (map[string][]byte, error)
 	packageDir, applicationsDir, dataDir, command, plist, source, singbox string
 	uid                                                                   int
@@ -37,14 +39,10 @@ type installRecord struct {
 
 func systemInstallation() (installation, error) {
 	source, err := os.Executable()
-	c := &controller{root: "/var/lib/sbm", bin: defaultBinary()}
 	if err != nil {
 		return installation{}, err
 	}
-	if err := c.configureBinary(); err != nil {
-		return installation{}, err
-	}
-	return installation{notificationBundle: desktopnotify.Bundle, applicationsDir: desktopnotify.ApplicationsDir, packageDir: "/opt/sbm", dataDir: "/var/lib/sbm", command: "/usr/local/bin/sbm", plist: "/Library/LaunchDaemons/" + serviceLabel + ".plist", source: source, singbox: c.bin, uid: 0, service: launchService}, nil
+	return installation{configDir: "/etc/sbm", notificationBundle: desktopnotify.Bundle, applicationsDir: desktopnotify.ApplicationsDir, packageDir: "/opt/sbm", dataDir: "/var/lib/sbm", command: "/usr/local/bin/sbm", plist: "/Library/LaunchDaemons/" + serviceLabel + ".plist", source: source, singbox: defaultBinary(), uid: 0, service: launchService}, nil
 }
 
 func launchService(ctx context.Context, action, plist string) error {
@@ -76,6 +74,56 @@ func launchService(ctx context.Context, action, plist string) error {
 	return nil
 }
 
+const activationLock = "install-activation.lock"
+
+func (i installation) clearControlSocket(ctx context.Context) error {
+	lock, err := lockFile(ctx, filepath.Join(i.dataDir, "daemon.lock"), true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	path := filepath.Join(i.dataDir, "control.sock")
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return errors.New("unsafe SBM control socket")
+	}
+	return os.Remove(path)
+}
+
+func (i installation) waitForService(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		conn, err := (&net.Dialer{Timeout: 250 * time.Millisecond}).DialContext(ctx, "unix", filepath.Join(i.dataDir, "control.sock"))
+		if err == nil {
+			deadline := time.Now().Add(250 * time.Millisecond)
+			if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+				deadline = end
+			}
+			_ = conn.SetDeadline(deadline)
+			var status Status
+			err = json.NewEncoder(conn).Encode(Request{Action: "status"})
+			if err == nil {
+				err = json.NewDecoder(conn).Decode(&status)
+			}
+			conn.Close()
+			if err == nil && status.State == "stopped" && status.Error == "" {
+				return nil
+			}
+		}
+		if !pause(ctx, 25*time.Millisecond) {
+			break
+		}
+	}
+	return errors.New("replacement SBM service did not become ready")
+}
+
 // Install packages the current executable; a new service has no connection intent.
 func Install(ctx context.Context, dryRun bool) error {
 	_, err := InstallResult(ctx, dryRun)
@@ -83,12 +131,17 @@ func Install(ctx context.Context, dryRun bool) error {
 }
 
 func InstallResult(ctx context.Context, dryRun bool) (string, error) {
+	return installResultWithMigration(ctx, dryRun, "", "")
+}
+
+func installResultWithMigration(ctx context.Context, dryRun bool, from, to string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	i, err := systemInstallation()
 	if err != nil {
 		return "", err
 	}
+	i.migrationFrom, i.migrationTo = from, to
 	return i.installResult(ctx, dryRun)
 }
 
@@ -114,6 +167,10 @@ func (i installation) installResult(ctx context.Context, dryRun bool) (string, e
 				complete = false
 			}
 		}
+		if i.configDir != "" {
+			var migrated migrationNaming
+			complete = complete && i.migrationFrom == "" && readJSON(filepath.Join(i.dataDir, "configuration-migrated.json"), &migrated) == nil
+		}
 		if complete && i.appMatches(payload) && !i.hasLegacyApp() {
 			if err := i.service(ctx, "inspect", i.plist); err == nil {
 				return "unchanged", nil
@@ -127,6 +184,9 @@ func (i installation) installResult(ctx context.Context, dryRun bool) (string, e
 	}
 	if dryRun {
 		preview := "would install app at " + i.appPath()
+		if i.configDir != "" {
+			preview += " and prepare configuration in " + i.configDir
+		}
 		if i.hasLegacyApp() {
 			preview += " and remove the managed app at " + i.legacyAppPath()
 		}
@@ -365,7 +425,16 @@ func makeInstallDirectory(path string, mode fs.FileMode) error {
 	return os.Chmod(path, mode)
 }
 
-func (i installation) dependencies() error {
+func (i *installation) dependencies() error {
+	if i.configDir != "" {
+		bin, err := i.configuredSingbox()
+		if err != nil {
+			return err
+		}
+		if bin != "" {
+			i.singbox = bin
+		}
+	}
 	for _, dependency := range []struct {
 		path       string
 		executable bool
@@ -379,7 +448,41 @@ func (i installation) dependencies() error {
 	return nil
 }
 
-func (i installation) install(ctx context.Context, dryRun bool) error {
+func (i installation) configuredSingbox() (string, error) {
+	const setting = "sing-box-bin.json"
+	for _, dir := range []string{i.configDir, i.dataDir} {
+		if err := privateDir(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+	}
+	path := filepath.Join(i.configDir, setting)
+	alias, err := migrationAlias(path)
+	if err != nil {
+		return "", err
+	}
+	var bin string
+	if err := readJSONWithLinks(path, &bin, alias != ""); errors.Is(err, fs.ErrNotExist) {
+		// An interrupted migration can have created the directory without
+		// publishing this file. Once migrated, /etc/sbm is authoritative.
+		if _, err := os.Lstat(filepath.Join(i.dataDir, "configuration-migrated.json")); !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		if err := readJSON(filepath.Join(i.dataDir, setting), &bin); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return "", nil
+			}
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(bin) {
+		return "", errors.New("sing-box path configuration must contain an absolute path")
+	}
+	return bin, nil
+}
+
+func (i installation) install(ctx context.Context, dryRun bool) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -404,7 +507,7 @@ func (i installation) install(ctx context.Context, dryRun bool) error {
 			if err = i.secure(path, false, 0600); err != nil {
 				return err
 			}
-			file, e := os.OpenFile(path, os.O_RDWR, 0)
+			file, e := os.Open(path)
 			if errors.Is(e, fs.ErrNotExist) {
 				continue
 			}
@@ -417,7 +520,7 @@ func (i installation) install(ctx context.Context, dryRun bool) error {
 				return errors.New("SBM operation or session is active")
 			}
 		}
-		return nil
+		return i.migrate(true)
 	}
 	if err = makeInstallDirectory(i.dataDir, 0700); err != nil {
 		return err
@@ -475,34 +578,159 @@ func (i installation) install(ctx context.Context, dryRun bool) error {
 	if err = log.Close(); err != nil {
 		return err
 	}
-	if err = atomicInstall(i.recordPath(), encoded, 0600); err != nil {
-		return err
+	transactional := i.configDir != ""
+	var restore func() error
+	wasRunning := false
+	if transactional {
+		restore, err = i.snapshotInstallation()
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(i.plist); err == nil {
+			err = i.service(ctx, "inspect", i.plist)
+			wasRunning = err == nil
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
 	}
-	if err = i.service(ctx, "stop", i.plist); err != nil {
-		return err
-	}
-	if err = installApp(i.appPath(), payload); err != nil {
-		return err
-	}
-	if err = atomicInstall(i.binary(), data, 0755); err != nil {
-		return err
-	}
-	for _, path := range []string{i.command} {
-		if _, err = os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-			if err = os.Symlink(i.binary(), path); err != nil {
+
+	stopped, startAttempted := false, false
+	var activation *os.File
+	defer func() {
+		if activation != nil {
+			activation.Close()
+		}
+	}()
+	defer func() {
+		if retErr == nil || !transactional || !stopped {
+			return
+		}
+		if err := restore(); err != nil {
+			retErr = errors.Join(retErr, err)
+			return
+		}
+		if activation != nil {
+			activation.Close()
+			activation = nil
+		}
+		if wasRunning {
+			recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			retErr = errors.Join(retErr, i.service(recoveryCtx, "start", i.plist))
+		}
+	}()
+	return i.migrateAndActivate(false, func() error {
+		if err := i.service(ctx, "stop", i.plist); err != nil {
+			return err
+		}
+		stopped = true
+		if err := atomicInstall(i.recordPath(), encoded, 0600); err != nil {
+			return err
+		}
+		if err := installApp(i.appPath(), payload); err != nil {
+			return err
+		}
+		if err := atomicInstall(i.binary(), data, 0755); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(i.command); errors.Is(err, fs.ErrNotExist) {
+			if err := os.Symlink(i.binary(), i.command); err != nil {
 				return err
 			}
 		} else if err != nil {
 			return err
 		}
+		if err := atomicInstall(i.plist, plist, 0644); err != nil {
+			return err
+		}
+		if transactional {
+			if err := i.clearControlSocket(ctx); err != nil {
+				return err
+			}
+			// Publish the handoff only after configuration and launch artifacts
+			// are ready. Keep both installer locks through readiness and commit.
+			activation, err = lockFile(ctx, filepath.Join(i.dataDir, activationLock), false)
+			if err != nil {
+				return err
+			}
+		}
+		startAttempted = true
+		if err := i.service(ctx, "start", i.plist); err != nil {
+			return err
+		}
+		if transactional {
+			if err := i.waitForService(ctx); err != nil {
+				return err
+			}
+		}
+		return removeApp(i.legacyAppPath())
+	}, func() error {
+		if !transactional || !startAttempted {
+			return nil
+		}
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if err := i.service(recoveryCtx, "stop", i.plist); err != nil {
+			return err
+		}
+		return i.clearControlSocket(recoveryCtx)
+	})
+}
+
+// Capture managed artifacts before replacing a stopped installation's service.
+func (i installation) snapshotInstallation() (func() error, error) {
+	type previousFile struct {
+		path string
+		mode fs.FileMode
+		data []byte
 	}
-	if err = atomicInstall(i.plist, plist, 0644); err != nil {
-		return err
+	paths := []string{i.recordPath(), i.binary(), i.plist, i.command}
+	for _, app := range []string{i.appPath(), i.legacyAppPath()} {
+		paths = append(paths, appBundleDirs(app)...)
+		for _, resource := range desktopnotify.Resources() {
+			paths = append(paths, filepath.Join(app, resource.Name))
+		}
 	}
-	if err := i.service(ctx, "start", i.plist); err != nil {
-		return err
+	var files []previousFile
+	for _, path := range paths {
+		file := previousFile{path: path}
+		info, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			files = append(files, file)
+			continue
+		case err != nil:
+			return nil, err
+		}
+		file.mode = info.Mode()
+		if info.Mode().IsRegular() {
+			file.data, err = os.ReadFile(path)
+			if err != nil {
+				return nil, err
+			}
+		}
+		files = append(files, file)
 	}
-	return removeApp(i.legacyAppPath())
+	return func() error {
+		var result error
+		for _, file := range files {
+			switch {
+			case file.mode.IsDir():
+				result = errors.Join(result, makeInstallDirectory(file.path, file.mode.Perm()))
+			case file.mode != 0 && file.mode.IsRegular():
+				result = errors.Join(result, atomicInstall(file.path, file.data, file.mode.Perm()))
+			}
+		}
+		for _, file := range slices.Backward(files) {
+			if file.mode == 0 {
+				if err := os.Remove(file.path); !errors.Is(err, fs.ErrNotExist) {
+					result = errors.Join(result, err)
+				}
+			}
+		}
+		return result
+	}, nil
 }
 
 func (i installation) uninstall(ctx context.Context) error {

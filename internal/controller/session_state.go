@@ -77,31 +77,59 @@ type intent struct {
 }
 
 func readIntent(root string) (string, error) {
-	var state intent
-	err := readJSON(filepath.Join(root, "desired.json"), &state)
+	saved, err := readPreferences(root)
+	if !saved.Autostart {
+		return "", err
+	}
+	return saved.Profile, err
+}
+
+type preferences struct {
+	pair
+	Autostart bool `json:"autostart"`
+}
+
+func readPreferences(root string) (preferences, error) {
+	var saved struct {
+		pair
+		Autostart *bool `json:"autostart"`
+	}
+	err := readJSON(filepath.Join(root, "desired.json"), &saved)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
+		return preferences{}, nil
 	}
-	if err != nil || (state.Profile != "" && !namePattern.MatchString(state.Profile)) {
-		return "", fmt.Errorf("invalid saved connection state")
+	if err != nil || saved.Profile != "" && !namePattern.MatchString(saved.Profile) || saved.Policy != "" && !namePattern.MatchString(saved.Policy) {
+		return preferences{}, errors.New("invalid saved connection state")
 	}
-	return state.Profile, nil
+	auto := saved.Profile != ""
+	if saved.Autostart != nil {
+		auto = *saved.Autostart
+	}
+	return preferences{pair: saved.pair, Autostart: auto}, nil
 }
 
 func OfflineStatus(root string) (Status, error) {
-	profile, err := readIntent(root)
-	return Status{State: "stopped", SavedProfile: profile}, err
+	saved, err := readPreferences(root)
+	status := Status{State: "stopped"}
+	status.setPreferences(saved)
+	return status, err
 }
 
-// StopOffline clears saved intent only when no session owns the state.
 func StopOffline(ctx context.Context, root string) (Status, error) {
 	lock, err := lockSession(ctx, root)
 	if err != nil {
 		return Status{}, err
 	}
 	defer lock.Close()
-	if err := writeJSON(filepath.Join(root, "desired.json"), intent{}); err != nil {
+	saved, err := readPreferences(root)
+	if err != nil {
+		return Status{}, err
+	}
+	saved.Autostart = false
+	if err := writeJSON(filepath.Join(root, "desired.json"), saved); err != nil {
 		return Status{}, fmt.Errorf("cannot save connection state")
 	}
-	return Status{State: "stopped"}, nil
+	status := Status{State: "stopped"}
+	status.setPreferences(saved)
+	return status, nil
 }

@@ -38,7 +38,7 @@ func (c *controller) recoverStopped() error {
 	}
 	if _, err := os.Lstat(c.path("tailscale.json")); err == nil {
 		var executable string
-		if err := readJSON(c.path("tailscale-cli.json"), &executable); err != nil || executable == "" {
+		if err := readJSON(c.configPath("tailscale-cli.json"), &executable); err != nil || executable == "" {
 			return errors.New("Tailscale recovery configuration is unavailable")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

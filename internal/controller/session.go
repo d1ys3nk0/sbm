@@ -53,10 +53,20 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		return err
 	}
 	var profile savedProfile
-	if err := readJSON(path, &profile); err != nil {
+	if err := c.readProfile(path, &profile); err != nil {
 		return errors.New("Unknown or invalid profile")
 	}
-	if err := c.updateGeoIP(ctx, true, profile.Policy, nil); err != nil {
+	policy := profile.Policy
+	if c.configRoot != "" {
+		policyPath, err := c.definitionPath("policies", c.policyName)
+		if err != nil {
+			return err
+		}
+		if err := readJSON(policyPath, &policy); err != nil {
+			return err
+		}
+	}
+	if err := c.updateGeoIP(ctx, true, policy, nil); err != nil {
 		if _, journalErr := os.Lstat(c.path("geoip-activation.json")); journalErr == nil {
 			return errors.Join(errSessionCleanup, err)
 		}
@@ -67,8 +77,8 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		return err
 	}
 	// A subscription refresh can replace the labels alongside the saved nodes.
-	var display struct{ Labels map[string]string }
-	_ = readJSON(path, &display)
+	var display savedProfile
+	_ = c.readProfile(path, &display)
 	var cmd *exec.Cmd
 	defer func() {
 		if cmd != nil {
@@ -107,7 +117,7 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 	}
 	var selection *sessionServers
 	var requests <-chan serverRequest
-	if profile.Policy == nil {
+	if profile.Policy == nil && (c.configRoot == "" || profile.URL != "") {
 		selection = &sessionServers{
 			c: c, proxy: proxy, labels: display.Labels,
 			path: c.path("server-selection-" + name + ".json"),
@@ -278,7 +288,7 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		return errors.New("Could not verify GeoIP activation")
 	}
 	update := func(scheduled bool) error {
-		return c.updateGeoIP(ctx, scheduled, profile.Policy, activate)
+		return c.updateGeoIP(ctx, scheduled, policy, activate)
 	}
 
 	var overrideRequests <-chan routeOverrideRequest

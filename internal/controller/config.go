@@ -32,8 +32,16 @@ func ensureObject(parent map[string]any, key string) map[string]any {
 }
 
 func (c *controller) build(nodes []map[string]any) (map[string]any, error) {
+	path := c.path("policy.json")
+	if c.configRoot != "" {
+		var err error
+		path, err = c.definitionPath("policies", c.policyName)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var policy map[string]any
-	if err := readJSON(c.path("policy.json"), &policy); err != nil || policy == nil {
+	if err := readJSON(path, &policy); err != nil || policy == nil {
 		return nil, errors.New("Install a valid system network policy first")
 	}
 	return c.buildPolicy(policy, nodes)
@@ -46,12 +54,19 @@ func (c *controller) buildPolicy(policy map[string]any, nodes []map[string]any) 
 		outbound := object(value)
 		switch outbound["type"] {
 		case "selector", "urltest":
+			if c.configRoot != "" && (outbound["type"] != "selector" || len(outbound) != 2) {
+				return nil, errors.New("policy requires a selector placeholder")
+			}
 			if group != nil {
 				return nil, errors.New("System policy must have one proxy group")
 			}
 			group = outbound
 		case "direct", "block", "dns":
 			kept = append(kept, outbound)
+		default:
+			if c.configRoot != "" {
+				return nil, errors.New("policy cannot define network nodes")
+			}
 		}
 	}
 	if group == nil {

@@ -18,7 +18,7 @@ type routeCheck struct {
 
 func (c *controller) checkRoutes(ctx context.Context) error {
 	var checks []routeCheck
-	if err := readJSON(c.path("route-checks.json"), &checks); errors.Is(err, os.ErrNotExist) {
+	if err := readJSON(c.configPath("route-checks.json"), &checks); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return errors.New("Invalid route check configuration")

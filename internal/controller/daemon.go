@@ -18,20 +18,30 @@ import (
 
 type Request struct {
 	Action        string        `json:"action"`
+	Policy        string        `json:"policy,omitempty"`
 	Profile       string        `json:"profile,omitempty"`
 	ServerID      string        `json:"server_id,omitempty"`
 	RouteOverride *overrideEdit `json:"route_override,omitempty"`
 }
 
 type Status struct {
-	State           string `json:"state"`
-	Profile         string `json:"profile,omitempty"`
-	SavedProfile    string `json:"saved_profile,omitempty"`
-	Error           string `json:"error,omitempty"`
-	Health          string `json:"-"`
-	OverrideChanged *bool
+	Policy, SavedPolicy, LastProfile, LastPolicy string
+	State                                        string `json:"state"`
+	Profile                                      string `json:"profile,omitempty"`
+	SavedProfile                                 string `json:"saved_profile,omitempty"`
+	Error                                        string `json:"error,omitempty"`
+	Health                                       string `json:"-"`
+	OverrideChanged                              *bool
 	*ServerStatus
 	Servers []server
+}
+
+func (s *Status) setPreferences(saved preferences) {
+	s.LastProfile, s.LastPolicy = saved.Profile, saved.Policy
+	s.SavedProfile, s.SavedPolicy = "", ""
+	if saved.Autostart {
+		s.SavedProfile, s.SavedPolicy = saved.Profile, saved.Policy
+	}
 }
 
 func (s Status) MarshalJSON() ([]byte, error) {
@@ -68,6 +78,10 @@ func (s Status) MarshalJSON() ([]byte, error) {
 		State           string            `json:"state"`
 		Mode            string            `json:"mode"`
 		Profile         string            `json:"profile"`
+		Policy          string            `json:"policy"`
+		DesiredPolicy   string            `json:"desired_policy"`
+		LastProfile     string            `json:"last_profile"`
+		LastPolicy      string            `json:"last_policy"`
 		DesiredProfile  string            `json:"desired_profile"`
 		Health          string            `json:"health"`
 		Error           string            `json:"error"`
@@ -75,7 +89,7 @@ func (s Status) MarshalJSON() ([]byte, error) {
 		OverrideChanged *bool             `json:"override_changed,omitempty"`
 		*ServerStatus
 		Servers []server `json:"servers,omitempty"`
-	}{state, mode, s.Profile, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.OverrideChanged, s.ServerStatus, s.Servers})
+	}{state, mode, s.Profile, s.Policy, s.SavedPolicy, s.LastProfile, s.LastPolicy, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.OverrideChanged, s.ServerStatus, s.Servers})
 }
 
 type sessionProfile struct{ Name string }
@@ -83,20 +97,21 @@ type sessionProfile struct{ Name string }
 type runner func(context.Context, sessionProfile, func(string), func(verifiedNode)) error
 
 type daemon struct {
-	ctx        context.Context
-	root       string
-	controller *controller
-	run        runner
-	load       func(string) (sessionProfile, error)
-	notify     func(string)
-	control    sync.Mutex
-	mu         sync.Mutex
-	status     Status
-	cancel     context.CancelFunc
-	done       chan struct{}
-	session    *os.File
-	foreground bool
-	servers    *serverControl
+	ctx                context.Context
+	root               string
+	controller         *controller
+	replacePreferences func(string, any) (bool, error)
+	run                runner
+	load               func(string) (sessionProfile, error)
+	notify             func(string)
+	control            sync.Mutex
+	mu                 sync.Mutex
+	status             Status
+	cancel             context.CancelFunc
+	done               chan struct{}
+	session            *os.File
+	foreground         bool
+	servers            *serverControl
 }
 
 func (d *daemon) loadProfile(name string) (sessionProfile, error) {
@@ -108,7 +123,7 @@ func (d *daemon) loadProfile(name string) (sessionProfile, error) {
 		return sessionProfile{}, err
 	}
 	var profile savedProfile
-	if err := readJSON(path, &profile); err != nil || len(profile.Nodes) == 0 {
+	if err := d.controller.readProfile(path, &profile); err != nil || len(profile.Nodes) == 0 && profile.URL == "" {
 		return sessionProfile{}, errors.New("Unknown or invalid profile")
 	}
 	return sessionProfile{Name: name}, nil
@@ -156,19 +171,23 @@ func (d *daemon) stopWorker() error {
 		}
 	}
 	d.mu.Lock()
-	d.status.Profile = ""
+	d.status.Profile, d.status.Policy = "", ""
 	d.status.State = "stopped"
 	d.status.Error = ""
 	d.mu.Unlock()
 	return nil
 }
 
-func (d *daemon) launch(name string, persistent bool) <-chan struct{} {
+func (d *daemon) launch(name string, persistent bool, policies ...string) <-chan struct{} {
+	policy := ""
+	if len(policies) > 0 {
+		policy = policies[0]
+	}
 	ctx, cancel := context.WithCancel(d.ctx)
 	done := make(chan struct{})
 	d.cancel, d.done = cancel, done
 	d.mu.Lock()
-	d.status.Profile = name
+	d.status.Profile, d.status.Policy = name, policy
 	d.status.State = "waiting-network"
 	d.mu.Unlock()
 	session := d.session
@@ -214,7 +233,9 @@ func (d *daemon) launch(name string, persistent bool) <-chan struct{} {
 				d.mu.Lock()
 				d.servers = control
 				d.mu.Unlock()
-				err = d.controller.runSession(ctx, profile.Name, reportState, reportNode, control)
+				sessionController := *d.controller
+				sessionController.policyName = policy
+				err = sessionController.runSession(ctx, profile.Name, reportState, reportNode, control)
 				d.mu.Lock()
 				d.servers = nil
 				close(control.done)
@@ -284,6 +305,23 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 		return Status{OverrideChanged: &changed}, nil, err
 	}
 
+	composable := d.controller != nil && d.controller.configRoot != ""
+	var saved preferences
+	if composable {
+		var err error
+		saved, err = readPreferences(d.root)
+		if err != nil {
+			return Status{}, nil, err
+		}
+		if req.Action == "start" || req.Action == "run" || req.Action == "toggle" {
+			selected := (pair{Profile: req.Profile, Policy: req.Policy}).withDefaults(saved.pair)
+			if !namePattern.MatchString(selected.Profile) || !namePattern.MatchString(selected.Policy) {
+				return Status{}, nil, ErrUsage
+			}
+			req.Profile, req.Policy = selected.Profile, selected.Policy
+		}
+	}
+
 	if d.foreground && (req.Action == "start" || req.Action == "toggle" && (current.Profile == "" || current.State == "stopped" || current.State == "failed" || current.State == "authentication-required")) {
 		return Status{}, nil, fmt.Errorf("foreground session is ending; retry the command")
 	}
@@ -293,8 +331,8 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 			return Status{}, nil, fmt.Errorf("invalid profile name")
 		}
 		if current.SavedProfile != "" || (current.Profile != "" && current.State != "stopped" && current.State != "failed" && current.State != "authentication-required") {
-			if current.SavedProfile != "" && current.SavedProfile != req.Profile || current.Profile != "" && current.Profile != req.Profile {
-				return Status{}, nil, fmt.Errorf("stop the existing session before changing profiles")
+			if current.SavedProfile != "" && (current.SavedProfile != req.Profile || current.SavedPolicy != req.Policy) || current.Profile != "" && (current.Profile != req.Profile || current.Policy != req.Policy) {
+				return Status{}, nil, fmt.Errorf("stop the existing session before changing the selected profile or policy")
 			}
 			req.Action = "stop"
 		} else {
@@ -313,16 +351,25 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 		return Status{}, nil, fmt.Errorf("stop the existing session before foreground run")
 	}
 	if req.Action == "start" {
-		if current.SavedProfile != "" && current.SavedProfile != req.Profile || current.Profile != "" && current.Profile != req.Profile && current.State != "stopped" {
-			return Status{}, nil, fmt.Errorf("stop the existing session before changing profiles")
+		if current.SavedProfile != "" && (current.SavedProfile != req.Profile || current.SavedPolicy != req.Policy) || current.Profile != "" && (current.Profile != req.Profile || current.Policy != req.Policy) && current.State != "stopped" {
+			return Status{}, nil, fmt.Errorf("stop the existing session before changing the selected profile or policy")
 		}
-		if current.SavedProfile == req.Profile && current.State != "failed" && current.State != "authentication-required" && current.State != "stopped" {
+		if current.SavedProfile == req.Profile && current.SavedPolicy == req.Policy && current.State != "failed" && current.State != "authentication-required" && current.State != "stopped" {
 			return current, nil, nil
 		}
 		if current.SavedProfile == "" && current.Profile != "" && current.State != "stopped" && current.State != "failed" && current.State != "authentication-required" {
 			return Status{}, nil, fmt.Errorf("stop the foreground session before starting in the background")
 		}
 	}
+	if composable && req.Action != "stop" {
+		c := *d.controller
+		c.policyName = req.Policy
+		c.out = io.Discard
+		if err := c.validatePair(d.ctx, req.Profile, true); err != nil {
+			return Status{}, nil, err
+		}
+	}
+
 	if req.Action == "start" || req.Action == "run" {
 		if d.controller != nil {
 			if err := d.controller.pendingSession(); err != nil {
@@ -339,20 +386,30 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 		}
 		d.session = session
 	}
-	if req.Action != "run" {
-		saved := ""
-		if req.Action == "start" {
-			saved = req.Profile
+	if composable || req.Action != "run" {
+		if req.Action == "start" || req.Action == "run" {
+			saved.pair = pair{Profile: req.Profile, Policy: req.Policy}
 		}
-		if err := writeJSON(filepath.Join(d.root, "desired.json"), intent{Profile: saved}); err != nil {
+		saved.Autostart = req.Action == "start"
+		replace := d.replacePreferences
+		if replace == nil {
+			replace = replaceJSON
+		}
+		replaced, err := replace(filepath.Join(d.root, "desired.json"), saved)
+		if err != nil && !replaced {
 			if d.session != nil {
 				d.session.Close()
 				d.session = nil
 			}
 			return Status{}, nil, fmt.Errorf("cannot save connection state")
 		}
+		// Once the rename is visible, the daemon must honor the same intent
+		// a subsequent daemon will read, even if directory sync failed.
+		if err != nil && d.controller != nil {
+			fmt.Fprintln(d.controller.errOut, "Connection state was saved but could not be synced")
+		}
 		d.mu.Lock()
-		d.status.SavedProfile = saved
+		d.status.setPreferences(saved)
 		d.mu.Unlock()
 	}
 	if err := d.stopWorker(); err != nil {
@@ -370,7 +427,7 @@ func (d *daemon) handle(req Request) (Status, <-chan struct{}, error) {
 		}
 		return d.snapshot(), nil, nil
 	}
-	done := d.launch(req.Profile, req.Action == "start")
+	done := d.launch(req.Profile, req.Action == "start", req.Policy)
 	return d.snapshot(), done, nil
 }
 
@@ -386,6 +443,17 @@ func (d *daemon) serve(conn net.Conn) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
+	if d.controller != nil && d.controller.configRoot != "" {
+		switch req.Action {
+		case "start-pair":
+			req.Action = "start"
+		case "toggle-pair":
+			req.Action = "toggle"
+		case "start", "toggle":
+			_ = json.NewEncoder(conn).Encode(Status{Error: "this service requires an SBM client that supports profile and policy pairs"})
+			return
+		}
+	}
 	status, _, err := d.handle(req)
 	if err != nil {
 		status.Error = err.Error()
@@ -394,67 +462,77 @@ func (d *daemon) serve(conn net.Conn) {
 }
 
 func serveDaemon(ctx context.Context, c *controller) error {
+	if err := CheckRoot(c.root); err != nil {
+		return err
+	}
+	return serveDaemonAtRoot(ctx, c)
+}
+
+func serveDaemonAtRoot(ctx context.Context, c *controller) error {
 	root := c.root
-	if err := CheckRoot(root); err != nil {
+	if _, err := c.definitionDir("profiles"); err != nil {
 		return err
 	}
-	if err := CheckRoot(filepath.Join(root, "profiles")); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(filepath.Join(root, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := lockFile(ctx, filepath.Join(root, "daemon.lock"), false)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("another SBM daemon owns this state: %w", err)
+	// During replacement the installer holds both locks and waits for a
+	// serving socket. Its activation lock delegates only stopped startup.
+	activation, err := lockFile(ctx, c.path(activationLock), false)
+	delegated := errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	if err != nil && !delegated {
+		return err
 	}
-	control, err := LockControl(ctx, root)
+	releaseControl := func() {}
+	if !delegated {
+		activation.Close()
+		control, err := lockFile(ctx, c.path("control.lock"), true)
+		if err != nil {
+			return err
+		}
+		releaseControl = func() { control.Close() }
+		defer releaseControl()
+	}
+	saved, err := readPreferences(root)
 	if err != nil {
 		return err
 	}
-	saved, err := readIntent(root)
-	if err != nil {
-		control.Close()
-		return err
+	if delegated && saved.Autostart {
+		return errors.New("replacement SBM service requires a stopped session")
 	}
 	socket := filepath.Join(root, "control.sock")
 	if err := os.Remove(socket); err != nil && !os.IsNotExist(err) {
-		control.Close()
 		return err
 	}
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
-		control.Close()
 		return err
 	}
 	defer listener.Close()
 	if err := os.Chmod(socket, 0600); err != nil {
-		control.Close()
 		return err
 	}
 	notifications := desktopnotify.New()
 	defer notifications.Close()
-	d := daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, status: Status{State: "stopped", SavedProfile: saved}}
-	if saved != "" {
-		if err := d.resumeBackground(saved); err != nil {
+	d := daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, status: Status{State: "stopped"}}
+	d.status.setPreferences(saved)
+	if saved.Autostart {
+		if err := d.resumeBackground(saved.Profile, saved.Policy); err != nil {
 			fmt.Fprintln(os.Stderr, "sbm: could not recover saved session:", err)
+			d.mu.Lock()
 			d.status.State = "failed"
 			d.status.Error = "network recovery failed; check private logs"
+			d.mu.Unlock()
 		}
+	} else if delegated {
+		d.recoverDaemonStopped()
 	} else if session, err := lockSession(ctx, root); err == nil {
-		if err := c.recoverStopped(); err != nil {
-			fmt.Fprintln(os.Stderr, "sbm: could not clean stale network state:", err)
-			d.status.State = "failed"
-			d.status.Error = "network recovery failed; check private logs"
-		} else if err := c.tailscale(false); err != nil {
-			fmt.Fprintln(os.Stderr, "sbm: could not clean stale network state:", err)
-			d.status.State = "failed"
-			d.status.Error = "network recovery failed; check private logs"
-		}
+		d.recoverDaemonStopped()
 		session.Close()
 	}
-	control.Close()
+	releaseControl()
 	go c.scheduleIdleGeoIP(ctx)
 	go func() {
 		<-ctx.Done()
@@ -475,25 +553,37 @@ func serveDaemon(ctx context.Context, c *controller) error {
 	}
 }
 
+func (d *daemon) recoverDaemonStopped() {
+	err := d.controller.recoverStopped()
+	if err == nil {
+		err = d.controller.tailscale(false)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sbm: could not clean stale network state:", err)
+		d.status.State = "failed"
+		d.status.Error = "network recovery failed; check private logs"
+	}
+}
+
 // Foreground runs a session in this process. The caller holds the control lock
 // until ready receives a result, preventing commands from missing the socket.
-func foreground(ctx context.Context, c *controller, name string, ready chan<- error) error {
+func foreground(ctx context.Context, c *controller, name string, ready chan<- error, policies ...string) error {
 	root := c.root
 	if err := CheckRoot(root); err != nil {
 		ready <- err
 		return err
 	}
-	if err := CheckRoot(filepath.Join(root, "profiles")); err != nil {
+	if _, err := c.definitionDir("profiles"); err != nil {
 		ready <- err
 		return err
 	}
 	notifications := desktopnotify.New()
 	defer notifications.Close()
 	d := &daemon{ctx: ctx, root: root, controller: c, notify: notifications.Notify, status: Status{State: "stopped"}, foreground: true}
-	return foregroundSession(ctx, d, name, ready)
+	return foregroundSession(ctx, d, name, ready, policies...)
 }
 
-func foregroundSession(ctx context.Context, d *daemon, name string, ready chan<- error) error {
+func foregroundSession(ctx context.Context, d *daemon, name string, ready chan<- error, policies ...string) error {
 	root := d.root
 	saved, err := readIntent(root)
 	if err != nil {
@@ -505,7 +595,11 @@ func foregroundSession(ctx context.Context, d *daemon, name string, ready chan<-
 		ready <- err
 		return err
 	}
-	_, done, err := d.handle(Request{Action: "run", Profile: name})
+	req := Request{Action: "run", Profile: name}
+	if len(policies) > 0 {
+		req.Policy = policies[0]
+	}
+	_, done, err := d.handle(req)
 	if err != nil {
 		ready <- err
 		return err
@@ -634,7 +728,7 @@ func (d *daemon) updateGeoIP() (Status, <-chan struct{}, error) {
 	}
 }
 
-func (d *daemon) resumeBackground(name string) error {
+func (d *daemon) resumeBackground(name string, policies ...string) error {
 	session, err := lockSession(d.ctx, d.root)
 	if err != nil {
 		return err
@@ -644,6 +738,6 @@ func (d *daemon) resumeBackground(name string) error {
 		return err
 	}
 	d.session = session
-	d.launch(name, true)
+	d.launch(name, true, policies...)
 	return nil
 }
