@@ -39,7 +39,7 @@ func (c *controller) selectNode(secret, group, node string) error {
 	return nil
 }
 
-func (c *controller) watchNodes(generation string, proxy proxyConfig) (string, error) {
+func (c *controller) watchNodes(generation string, proxy proxyConfig, h *healthCheck) (string, error) {
 	var selected string
 	// Keep a stop or connect from replacing the generation between testing and
 	// promoting a node. Each invocation probes only a bounded number of nodes.
@@ -56,7 +56,7 @@ func (c *controller) watchNodes(generation string, proxy proxyConfig) (string, e
 			health = healthState{Generation: generation}
 		}
 
-		selected, err = c.findHealthyNode(proxy, &health)
+		selected, err = c.findHealthyNode(proxy, &health, h)
 		health.Healthy = selected != ""
 		health.CheckedAt = float64(c.now().UnixNano()) / float64(time.Second)
 		return errors.Join(err, writeJSON(c.path("health.json"), health))
@@ -73,15 +73,17 @@ func (c *controller) currentNode(proxy proxyConfig) (string, error) {
 	return group.Now, nil
 }
 
-func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState) (string, error) {
+func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState, h *healthCheck) (string, error) {
 	current, err := c.currentNode(proxy)
 	if err != nil {
+		h.Reason = "Could not read the active SBM server"
 		return "", err
 	}
 
+	h.Blocked = current == unavailableNode
 	activeIndex := slices.Index(proxy.Nodes, current)
 	if activeIndex >= 0 {
-		healthy, err := c.checkNode(proxy.Secret, current)
+		healthy, err := c.checkNode(proxy.Secret, current, "current", h)
 		if err != nil {
 			return "", err
 		}
@@ -89,8 +91,10 @@ func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState) (st
 			return current, nil
 		}
 		if err := c.selectNode(proxy.Secret, proxy.Traffic, unavailableNode); err != nil {
+			h.Reason = "Could not block proxy traffic after the download failed"
 			return "", err
 		}
+		h.Blocked = true
 		health.NextNode = (activeIndex + 1) % len(proxy.Nodes)
 	}
 
@@ -100,14 +104,16 @@ func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState) (st
 			break
 		}
 		node := proxy.Nodes[index]
-		healthy, err := c.checkNode(proxy.Secret, node)
+		healthy, err := c.checkNode(proxy.Secret, node, "candidate", h)
 		if err != nil {
 			return "", err
 		}
 		if healthy {
 			if err := c.selectNode(proxy.Secret, proxy.Traffic, node); err != nil {
+				h.Reason = "Could not activate the verified server"
 				return "", err
 			}
+			h.Blocked = false
 			return node, nil
 		}
 		health.NextNode = (index + 1) % len(proxy.Nodes)
@@ -115,9 +121,15 @@ func (c *controller) findHealthyNode(proxy proxyConfig, health *healthState) (st
 	return "", nil
 }
 
-func (c *controller) checkNode(secret, node string) (bool, error) {
+func (c *controller) checkNode(secret, node, role string, h *healthCheck) (bool, error) {
 	if err := c.selectNode(secret, probeSelector, node); err != nil {
+		h.Reason = "Could not select the server for probing"
+		h.Attempts = append(h.Attempts, nodeAttempt{Server: server{ID: node}, Role: role})
 		return false, err
 	}
-	return c.bodyProbe(secret), nil
+	a := c.downloads(secret)
+	a.Server.ID = node
+	a.Role = role
+	h.Attempts = append(h.Attempts, a)
+	return a.passed(), nil
 }

@@ -11,6 +11,7 @@ import (
 )
 
 type statusReply struct {
+	diagnostics
 	Policy          string            `json:"policy"`
 	DesiredPolicy   string            `json:"desired_policy"`
 	LastProfile     string            `json:"last_profile"`
@@ -30,6 +31,10 @@ type statusReply struct {
 func (c *controller) request(ctx context.Context, req Request) (statusReply, error) {
 	if err := privateDir(c.root); err != nil {
 		return statusReply{}, err
+	}
+	// Status reads an immutable snapshot, even during a slow select or override.
+	if req.Action == "status" {
+		return c.requestLocked(ctx, req, nil)
 	}
 	control, err := lockFile(ctx, c.path("control.lock"), true)
 	if err != nil {

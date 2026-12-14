@@ -19,6 +19,9 @@ import (
 func testController(t *testing.T) *controller {
 	t.Helper()
 	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(root, "profiles"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -578,7 +581,7 @@ func TestVerifiedSelectionAfterFailoverAndRouteChecks(t *testing.T) {
 		{"third", "third", "third", false, false},
 	} {
 		healthyNode, routeFails, selectionFails = step.healthyNode, step.routeFails, step.selectionFails
-		selected, issue, err := c.checkSessionServer(context.Background(), generation, proxy, nil)
+		selected, issue, err := c.checkSessionServer(context.Background(), generation, proxy, nil, &healthCheck{})
 		got := selected
 		if issue != "" {
 			got = ""
@@ -644,7 +647,8 @@ func TestBodyProbeCancelsOtherDownload(t *testing.T) {
 					return result{code: 28}
 				}
 
-				if !c.bodyProbe("test-secret") {
+				a := c.downloads("test-secret")
+				if !a.passed() || len(a.Downloads) != 2 || (a.Downloads[0].Outcome != "cancelled" && a.Downloads[1].Outcome != "cancelled") {
 					t.Fatal("complete download did not pass")
 				}
 				select {

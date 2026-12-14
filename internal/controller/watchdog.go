@@ -27,38 +27,40 @@ func (c *controller) probe(port int, secret, url, expected string) bool {
 	return result.code == 0 && result.stdout == expected
 }
 
-// bodyProbe gives both providers the same deadline and drains both results
-// before the caller can change the probe route.
 func (c *controller) bodyProbe(secret string) bool {
+	return c.downloads(secret).passed()
+}
+
+// Both providers share a deadline. Drain both results before the caller
+// can change the probe route, keeping provider order stable for status.
+func (c *controller) downloads(secret string) nodeAttempt {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-
-	results := make(chan bool, 2)
-	go func() {
-		results <- c.downloadProbe(ctx, secret, bodyCheckURL, "200 32768")
-	}()
-	go func() {
-		results <- c.downloadProbe(ctx, secret, bodyFallbackURL, "206 32768", "--range", "0-32767")
-	}()
-
-	healthy := false
+	a := nodeAttempt{Downloads: make([]probeResult, 2)}
+	done := make(chan int, 2)
+	run := func(i int, name, url string, expected int, options ...string) {
+		a.Downloads[i] = c.downloadProbe(ctx, secret, name, url, expected, options...)
+		done <- i
+	}
+	go run(0, "Cloudflare", bodyCheckURL, 200)
+	go run(1, "OVH", bodyFallbackURL, 206, "--range", "0-32767")
 	for range 2 {
-		if <-results {
-			healthy = true
+		if a.Downloads[<-done].Outcome == "passed" {
 			cancel()
 		}
 	}
-	return healthy
+	return a
 }
 
-func (c *controller) downloadProbe(ctx context.Context, secret, url, expected string, options ...string) bool {
+func (c *controller) downloadProbe(ctx context.Context, secret, name, url string, expected int, options ...string) probeResult {
+	start := time.Now()
 	input := fmt.Sprintf("proxy-user = \"sbm:%s\"\n", secret)
 	args := []string{"-q", "--config", "-", "-fsS", "--max-time", "3",
 		"--noproxy", "", "--proxy", fmt.Sprintf("http://127.0.0.1:%d", probePort),
 		"--max-filesize", "32768", "-o", "/dev/null", "-w", "%{http_code} %{size_download}"}
 	args = append(args, options...)
 	result := c.runCommand(ctx, input, "/usr/bin/curl", append(args, url)...)
-	return result.code == 0 && result.stdout == expected && ctx.Err() == nil
+	return measureProbe(ctx, name, expected, 32768, start, result)
 }
 
 func (c *controller) uplinkProbe(secret string) bool {
@@ -100,7 +102,7 @@ func (c *controller) watchdog() error {
 		return err
 	}
 	if len(proxy.Nodes) > 0 {
-		_, err := c.watchNodes(generation, proxy)
+		_, err := c.watchNodes(generation, proxy, &healthCheck{})
 		return err
 	}
 	return c.watchLegacy(generation, proxy.Secret)

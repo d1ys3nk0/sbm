@@ -101,14 +101,14 @@ func TestManualServerProbeAndRollback(t *testing.T) {
 		}
 	}
 
-	if err := selection.selectServer(ctx, secondServerID); err == nil || !strings.Contains(err.Error(), "download check") {
+	if err := selection.selectServer(ctx, secondServerID, &healthCheck{}); err == nil || !strings.Contains(err.Error(), "download check") {
 		t.Fatalf("unhealthy manual selection: %v", err)
 	}
 	assertSelection(firstServerID, "")
 
 	network.healthy[secondServerID] = true
 	network.reject = secondServerID
-	if err := selection.selectServer(ctx, secondServerID); err == nil {
+	if err := selection.selectServer(ctx, secondServerID, &healthCheck{}); err == nil {
 		t.Fatal("expected the selector failure to be reported")
 	}
 	assertSelection(firstServerID, "")
@@ -116,25 +116,25 @@ func TestManualServerProbeAndRollback(t *testing.T) {
 	network.reject = ""
 	path := selection.path
 	selection.path = c.path("missing/office.json")
-	if err := selection.selectServer(ctx, secondServerID); err == nil || !strings.Contains(err.Error(), "Could not save") {
+	if err := selection.selectServer(ctx, secondServerID, &healthCheck{}); err == nil || !strings.Contains(err.Error(), "Could not save") {
 		t.Fatalf("preference write: %v", err)
 	}
 	assertSelection(firstServerID, "")
 	selection.path = path
 
-	if err := selection.selectServer(ctx, secondServerID); err != nil {
+	if err := selection.selectServer(ctx, secondServerID, &healthCheck{}); err != nil {
 		t.Fatal(err)
 	}
 	assertSelection(secondServerID, secondServerID)
 
 	network.healthy[secondServerID] = false
-	if active, issue, err := selection.checkPinned(); active != "" || !strings.Contains(issue, "unavailable") || err != nil {
+	if active, issue, err := selection.checkPinned(&healthCheck{}); active != "" || !strings.Contains(issue, "unavailable") || err != nil {
 		t.Fatalf("failed pin check: active=%q issue=%q error=%v", active, issue, err)
 	}
 	assertSelection(unavailableNode, secondServerID)
 
 	network.healthy[secondServerID] = true
-	if active, issue, err := selection.checkPinned(); active != secondServerID || issue != "" || err != nil {
+	if active, issue, err := selection.checkPinned(&healthCheck{}); active != secondServerID || issue != "" || err != nil {
 		t.Fatalf("recovered pin check: active=%q issue=%q error=%v", active, issue, err)
 	}
 	assertSelection(secondServerID, secondServerID)
@@ -143,7 +143,7 @@ func TestManualServerProbeAndRollback(t *testing.T) {
 func TestQueuedServerRequestStaysWithOldSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		old := &serverControl{requests: make(chan serverRequest), done: make(chan struct{})}
-		old.snapshot.Store(&serverSnapshot{})
+		old.snapshot.Store(&serverSnapshot{servers: []server{{ID: secondServerID}}})
 		d := &daemon{servers: old}
 		result := make(chan error, 1)
 		go func() {
@@ -191,7 +191,26 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 	network := &testServerNetwork{
 		active: unavailableNode, healthy: map[string]bool{firstServerID: true, secondServerID: true},
 	}
-	c.runCommand = network.run
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	c.runCommand = func(ctx context.Context, input, binary string, args ...string) result {
+		if strings.Contains(input, testRouteURL) {
+			network.mu.Lock()
+			fail := network.routeFails
+			network.mu.Unlock()
+			if fail {
+				once.Do(func() {
+					close(stalled)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				})
+			}
+		}
+		return network.run(ctx, input, binary, args...)
+	}
 	resetSelector := func() {
 		network.mu.Lock()
 		defer network.mu.Unlock()
@@ -337,9 +356,36 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 		t.Fatalf("duplicate labels did not retain separate IDs: %+v", list.Servers)
 	}
 	network.mu.Lock()
+	network.healthy[secondServerID] = false
+	network.mu.Unlock()
+	if reply := solicit("select", secondServerID); reply.Error == "" {
+		t.Fatal("unhealthy server accepted")
+	}
+	if reply := solicit("status", ""); reply.Checking || reply.LastCheck == nil || reply.LastCheck.Trigger != "startup" || reply.Health != "healthy" || nodeID(reply.ActiveServer) != firstServerID {
+		t.Fatal("rejected selection displaced current health")
+	}
+	network.mu.Lock()
+	network.healthy[secondServerID] = true
 	network.routeFails = true
 	network.mu.Unlock()
-	if reply := solicit("select", secondServerID); reply.Error != "" || reply.ServerStatus == nil || nodeID(reply.ActiveServer) != secondServerID || nodeID(reply.PinnedServer) != secondServerID {
+	selected := make(chan error, 1)
+	go func() { _, err := c.request(ctx, Request{Action: "select", ServerID: secondServerID}); selected <- err }()
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("route check did not start")
+	}
+	readCtx, stopRead := context.WithTimeout(ctx, time.Second)
+	progress, err := c.request(readCtx, Request{Action: "status"})
+	stopRead()
+	close(release)
+	if err != nil || !progress.Checking || progress.LastCheck == nil || progress.LastCheck.Trigger != "startup" {
+		t.Errorf("status during check: %+v %v", progress, err)
+	}
+	if err := <-selected; err != nil {
+		t.Fatal(err)
+	}
+	if reply := solicit("status", ""); reply.Error != "" || reply.ServerStatus == nil || nodeID(reply.ActiveServer) != secondServerID || nodeID(reply.PinnedServer) != secondServerID {
 		t.Fatalf("foreground select: %+v, %+v", reply, reply.ServerStatus)
 	}
 	var listing bytes.Buffer
@@ -350,13 +396,34 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 	if reply := waitStatus("manual", secondServerID, "route check failed"); reply.Health != "unhealthy" {
 		t.Fatalf("failed route health: %+v", reply)
 	}
+	for _, flags := range [][]string{nil, {"-v"}, {"--json"}} {
+		var out bytes.Buffer
+		if err := mainContext(ctx, append([]string{"status"}, flags...), nil, &out, func() (*controller, error) { return c, nil }); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"Active server: North", "Last healthy:", "Last check:", "Reason: Route check", "route"}
+		if len(flags) > 0 {
+			if flags[0] == "--json" {
+				want = []string{`"last_check"`, `"last_healthy"`, `"trigger":"selection"`, firstServerID, secondServerID}
+			}
+			want = append(want, "Cloudflare", "OVH", secondServerID)
+		}
+		for _, part := range want {
+			if !strings.Contains(out.String(), part) {
+				t.Errorf("missing %q in %s", part, out.String())
+			}
+		}
+		if strings.Contains(out.String(), testRouteURL) {
+			t.Fatal("exposed route URL")
+		}
+	}
 	network.mu.Lock()
 	network.routeFails = false
 	network.mu.Unlock()
 	if reply := solicit("update-geoip", ""); reply.Error != "" {
 		t.Fatalf("GeoIP activation: %s", reply.Error)
 	}
-	if reply := waitStatus("manual", secondServerID, ""); reply.Health != "healthy" {
+	if reply := waitStatus("manual", secondServerID, ""); reply.Health != "healthy" || reply.LastCheck == nil || reply.LastCheck.Trigger != "geoip" {
 		t.Fatalf("post-GeoIP health: %+v", reply)
 	}
 	assertOverride("add", true)
@@ -376,7 +443,7 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 		return subscription("Renamed"), nil
 	}
 	startBackground()
-	if reply := waitStatus("manual", secondServerID, ""); reply.Mode != "background" || reply.PinnedServer.Label != "Renamed" {
+	if reply := waitStatus("manual", secondServerID, ""); reply.Mode != "background" || reply.PinnedServer.Label != "Renamed" || reply.LastCheck == nil || reply.LastCheck.Trigger != "startup" {
 		t.Fatalf("restarted status: %+v, %+v", reply, reply.ServerStatus)
 	}
 	assertOverride("del", false)
@@ -387,7 +454,7 @@ func TestSubscriptionSelectionAcrossSessions(t *testing.T) {
 		return subscription(""), nil
 	}
 	startBackground()
-	if reply := waitStatus("manual", "", "missing"); nodeID(reply.PinnedServer) != secondServerID || reply.Health != "unhealthy" {
+	if reply := waitStatus("manual", "", "missing"); nodeID(reply.PinnedServer) != secondServerID || reply.Health != "unhealthy" || reply.LastHealthy != nil || reply.LastCheck == nil || !reply.LastCheck.Blocked {
 		t.Fatalf("missing pin status: %+v, %+v", reply, reply.ServerStatus)
 	}
 	if reply := solicit("select", autoServer); reply.Error != "" || reply.ServerStatus == nil || reply.SelectionMode != "auto" || nodeID(reply.ActiveServer) != firstServerID {

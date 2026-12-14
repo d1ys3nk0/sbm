@@ -7,7 +7,7 @@ import (
 
 func TestConfiguredRouteChecks(t *testing.T) {
 	c := testController(t)
-	if err := c.checkRoutes(context.Background()); err != nil {
+	if err := c.checkRoutes(context.Background(), &healthCheck{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeJSON(c.path("route-checks.json"), []routeCheck{{Name: "direct", URL: "https://example.org"}, {Name: "tailnet", URL: "http://example.internal/health", ExpectedStatus: 204}}); err != nil {
@@ -21,11 +21,11 @@ func TestConfiguredRouteChecks(t *testing.T) {
 		}
 		return result{stdout: "204"}
 	}
-	if err := c.checkRoutes(context.Background()); err != nil || count != 2 {
+	if err := c.checkRoutes(context.Background(), &healthCheck{}); err != nil || count != 2 {
 		t.Fatalf("checks: %v, count %d", err, count)
 	}
 	c.runCommand = func(_ context.Context, _, _ string, _ ...string) result { return result{code: 1} }
-	if err := c.checkRoutes(context.Background()); err == nil {
+	if err := c.checkRoutes(context.Background(), &healthCheck{}); err == nil {
 		t.Fatal("failed route accepted")
 	}
 }
@@ -36,7 +36,7 @@ func TestConfiguredRouteChecksRejectCredentialsAndDuplicateNames(t *testing.T) {
 		if err := writeJSON(c.path("route-checks.json"), checks); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.checkRoutes(context.Background()); err == nil {
+		if err := c.checkRoutes(context.Background(), &healthCheck{}); err == nil {
 			t.Fatal("accepted invalid checks")
 		}
 	}

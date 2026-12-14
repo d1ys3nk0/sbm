@@ -40,6 +40,32 @@ For hosts requiring physical-uplink binding, the private `/etc/sbm/physical-upli
 
 `sudo sbm update-geoip` updates the applicable GeoIP rule set. SBM checks at startup, repeats successful checks after seven days, and retries failures hourly. During a session, a changed rule set is activated by restarting the owned sing-box process and verifying node connectivity and configured routes; failed activation restores the previous rules and retains a recovery journal if restoration cannot be confirmed. Configure optional private route checks in `/etc/sbm/route-checks.json` as a JSON array of objects containing `name`, `url`, and optional `expected_status` (default 200). These checks can cover proxy, direct, and tailnet destinations.
 
+### Diagnose connection health
+
+```sh
+sudo sbm status
+sudo sbm status -v
+sudo sbm status --json
+```
+
+For manual and subscription profiles, `status` shows the selected server, the age and duration of the latest completed check, and a summary of download and route probes. When health is poor, look for the reason and the last healthy server. A route failure can leave a server active. If SBM has blocked proxy traffic, the status shows that separately from an unknown selection.
+
+Use `-v` or `--verbose` to see full server IDs, each attempted server, provider timings, HTTP results, download sizes and named route checks. For example, a failed route can produce this summary even though the download succeeded.
+
+```text
+Health: unhealthy
+Server selection: auto
+Active server: Amsterdam 01
+Last check: 8s ago (8342 ms)
+Probes: download passed, routes 1/3 passed
+Reason: Route check "proxy": timeout
+Last healthy: 46s ago (Amsterdam 01)
+```
+
+One successful download is enough. SBM cancels the other provider if it is still running. Route checks stop at the first failure. Status reads the session's in-memory results without starting network requests. During a check, the previous completed result stays visible. A new session starts with no history.
+
+`--json` includes the full diagnostics with or without `-v`. The optional `last_check` and `last_healthy` fields appear as results become available, and `check_in_progress` is true during a check. An older service can still report basic status. Update the service as well as the CLI to see detailed results.
+
 ### Choose a subscription server
 
 ```sh

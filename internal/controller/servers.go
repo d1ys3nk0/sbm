@@ -31,6 +31,7 @@ type ServerStatus struct {
 }
 
 type serverSnapshot struct {
+	diagnostics
 	ServerStatus
 	servers []server
 	health  string
@@ -63,7 +64,7 @@ func (d *daemon) handleServers(req Request) (Status, error) {
 		return Status{}, errors.New("No active subscription session")
 	}
 	snapshot := control.snapshot.Load()
-	if snapshot == nil {
+	if snapshot == nil || snapshot.servers == nil {
 		return Status{}, errors.New("No subscription server list is loaded for this session")
 	}
 	if req.Action == "servers" {
@@ -161,7 +162,7 @@ func (s *sessionServers) describe(id string) *server {
 	return &server{ID: id, Label: label}
 }
 
-func (s *sessionServers) publish(active, issue string) {
+func (s *sessionServers) publish(active, issue string, d diagnostics) {
 	status := ServerStatus{
 		SelectionMode: "auto", ActiveServer: s.describe(active),
 		PinnedServer: s.describe(s.pin), SelectionIssue: issue,
@@ -176,7 +177,7 @@ func (s *sessionServers) publish(active, issue string) {
 		} else if active != "" {
 			health = "healthy"
 		}
-		s.control.snapshot.Store(&serverSnapshot{ServerStatus: status, servers: s.servers, health: health})
+		s.control.snapshot.Store(&serverSnapshot{diagnostics: d, ServerStatus: status, servers: s.servers, health: health})
 	}
 }
 
@@ -217,14 +218,14 @@ func (s *sessionServers) savePin(id string) error {
 	return nil
 }
 
-func (s *sessionServers) selectServer(ctx context.Context, id string) error {
+func (s *sessionServers) selectServer(ctx context.Context, id string, h *healthCheck) error {
 	if id == autoServer {
 		return s.savePin("")
 	}
 	if !slices.Contains(s.proxy.Nodes, id) {
 		return errors.New("Server is not in the active subscription")
 	}
-	healthy, err := s.c.checkNode(s.proxy.Secret, id)
+	healthy, err := s.c.checkNode(s.proxy.Secret, id, "requested", h)
 	if err != nil {
 		return err
 	}
@@ -252,7 +253,7 @@ func (s *sessionServers) selectServer(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *sessionServers) checkPinned() (active, issue string, err error) {
+func (s *sessionServers) checkPinned(h *healthCheck) (active, issue string, err error) {
 	current, err := s.c.currentNode(s.proxy)
 	if err != nil {
 		return "", "Could not read the active SBM server", err
@@ -268,7 +269,7 @@ func (s *sessionServers) checkPinned() (active, issue string, err error) {
 	if missing {
 		issue = "Pinned server is missing from the subscription"
 	} else {
-		healthy, probeErr := s.c.checkNode(s.proxy.Secret, s.pin)
+		healthy, probeErr := s.c.checkNode(s.proxy.Secret, s.pin, "pinned", h)
 		if healthy {
 			if current == s.pin {
 				return s.pin, "", nil
@@ -276,7 +277,10 @@ func (s *sessionServers) checkPinned() (active, issue string, err error) {
 			if err := s.setTraffic(s.pin); err == nil {
 				return s.pin, "", nil
 			} else {
-				return "", issue, errors.Join(err, s.restoreTraffic(unavailableNode))
+				restoreErr := s.restoreTraffic(unavailableNode)
+				h.Blocked = restoreErr == nil
+				h.Reason = "Could not activate the pinned server"
+				return "", issue, errors.Join(err, restoreErr)
 			}
 		}
 		err = probeErr
@@ -286,5 +290,6 @@ func (s *sessionServers) checkPinned() (active, issue string, err error) {
 			return "", issue, errors.Join(blockErr, errServerSelectionUncertain)
 		}
 	}
+	h.Blocked = true
 	return "", issue, err
 }

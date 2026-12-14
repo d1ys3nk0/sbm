@@ -296,9 +296,10 @@ func TestPairRequestsReachSessionWithSelectedNodesAndPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c.runCommand = func(_ context.Context, _, binary string, _ ...string) result {
+	network := testServerNetwork{active: unavailableNode, healthy: map[string]bool{"office": true, "home": true}}
+	c.runCommand = func(ctx context.Context, input, binary string, args ...string) result {
 		if binary == "/usr/bin/pgrep" || binary == "/usr/bin/curl" {
-			return result{code: 1}
+			return network.run(ctx, input, binary, args...)
 		}
 		if binary != c.bin {
 			t.Errorf("unexpected external command %s", binary)
@@ -350,12 +351,18 @@ func TestPairRequestsReachSessionWithSelectedNodesAndPolicy(t *testing.T) {
 				t.Fatal("CLI did not accept selected pair", err)
 			}
 			for {
-				if _, err := os.Stat(c.path("session-recovery.json")); err == nil {
+				if d.snapshot().LastCheck != nil {
 					break
 				}
 				if !pause(ctx, 10*time.Millisecond) {
 					t.Fatal("session never launched")
 				}
+			}
+			if err := runCLI("status", "-v"); err != nil || !strings.Contains(output.String(), "Active server: "+profile+"\n") || !strings.Contains(output.String(), "download passed") {
+				t.Fatalf("manual status: %v %s", err, output.String())
+			}
+			if err := runCLI("servers"); err == nil {
+				t.Fatal("manual session exposed subscription selection")
 			}
 			generation, err := c.active()
 			if err != nil || generation == "" {

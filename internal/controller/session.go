@@ -17,22 +17,26 @@ type verifiedNode struct {
 	id, label string
 }
 
-func (c *controller) checkSessionServer(ctx context.Context, generation string, proxy proxyConfig, selection *sessionServers) (active, issue string, err error) {
+func (c *controller) checkSessionServer(ctx context.Context, generation string, proxy proxyConfig, selection *sessionServers, h *healthCheck) (active, issue string, err error) {
 	if selection != nil && selection.pin != "" {
-		active, issue, err = selection.checkPinned()
+		active, issue, err = selection.checkPinned(h)
 	} else {
-		active, err = c.watchNodes(generation, proxy)
+		active, err = c.watchNodes(generation, proxy, h)
 		switch {
 		case err != nil:
 			issue = "Could not check automatic SBM server selection"
-			if current, readErr := c.currentNode(proxy); readErr == nil && current != unavailableNode {
-				active = current
+			h.Blocked = false
+			if current, readErr := c.currentNode(proxy); readErr == nil {
+				h.Blocked = current == unavailableNode
+				if !h.Blocked {
+					active = current
+				}
 			}
 		case active == "":
-			issue = "No healthy subscription server found"
+			issue = "No healthy server found"
 		}
 	}
-	if active != "" && err == nil && c.checkRoutes(ctx) != nil {
+	if active != "" && err == nil && c.checkRoutes(ctx, h) != nil {
 		issue = "Configured route check failed"
 	}
 	return active, issue, err
@@ -115,13 +119,10 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 	if err != nil {
 		return err
 	}
-	var selection *sessionServers
+	selection := &sessionServers{c: c, proxy: proxy, labels: display.Labels, control: control}
 	var requests <-chan serverRequest
 	if profile.Policy == nil && (c.configRoot == "" || profile.URL != "") {
-		selection = &sessionServers{
-			c: c, proxy: proxy, labels: display.Labels,
-			path: c.path("server-selection-" + name + ".json"),
-		}
+		selection.path = c.path("server-selection-" + name + ".json")
 		if selection.pin, err = readServerPin(selection.path); err != nil {
 			return err
 		}
@@ -129,7 +130,6 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 			selection.servers = append(selection.servers, *selection.describe(id))
 		}
 		if control != nil {
-			selection.control = control
 			requests = control.requests
 		}
 	}
@@ -228,11 +228,30 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 	}
 	// Finish checks through the same status and notification path for timer
 	// checks, manual changes and GeoIP activation.
-	report := func(active, issue string, err error) bool {
-		healthy := active != "" && issue == "" && err == nil
-		if selection != nil {
-			selection.publish(active, issue)
+	var history diagnostics
+	begin := func(trigger string) *healthCheck {
+		if control != nil {
+			previous := *control.snapshot.Load()
+			previous.Checking = true
+			control.snapshot.Store(&previous)
 		}
+		return &healthCheck{Trigger: trigger, started: time.Now()}
+	}
+	report := func(h *healthCheck, active, issue string, err error) bool {
+		healthy := active != "" && issue == "" && err == nil
+		h.Completed = c.now()
+		h.Duration = time.Since(h.started).Milliseconds()
+		for i, a := range h.Attempts {
+			h.Attempts[i].Server = *selection.describe(a.Server.ID)
+		}
+		if h.Reason == "" {
+			h.Reason = issue
+		}
+		history.LastCheck = h
+		if healthy {
+			history.LastHealthy = &healthyServer{Server: *selection.describe(active), At: h.Completed}
+		}
+		selection.publish(active, issue, history)
 		if healthy {
 			state("healthy")
 			label := display.Labels[active]
@@ -249,18 +268,16 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		}
 		return healthy
 	}
-	check := func() (bool, error) {
-		active, issue, err := c.checkSessionServer(ctx, generation, proxy, selection)
-		return report(active, issue, err), err
+	check := func(h *healthCheck) (bool, error) {
+		active, issue, err := c.checkSessionServer(ctx, generation, proxy, selection, h)
+		return report(h, active, issue, err), err
 	}
 	activate := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		state("connecting")
-		if selection != nil {
-			selection.publish("", "")
-		}
+		selection.publish("", "", diagnostics{LastHealthy: history.LastHealthy})
 		if err := stop(); err != nil {
 			return err
 		}
@@ -273,7 +290,7 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		state("running")
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
-			healthy, err := check()
+			healthy, err := check(begin("geoip"))
 			if healthy {
 				return nil
 			}
@@ -296,9 +313,8 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		overrideRequests = control.overrides
 	}
 	state("running")
-	if selection != nil {
-		selection.publish("", "")
-	}
+	selection.publish("", "", history)
+	trigger := "startup"
 	ticker := time.NewTimer(0)
 	defer ticker.Stop()
 	geoipTicker := time.NewTicker(time.Hour)
@@ -317,23 +333,28 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 			cmd = nil
 			return fmt.Errorf("sing-box stopped unexpectedly: %v", err)
 		case request := <-requests:
+			previous := control.snapshot.Load()
+			h := begin("selection")
 			err := ctx.Err()
 			if err == nil {
-				err = selection.selectServer(ctx, request.id)
+				err = selection.selectServer(ctx, request.id, h)
 			}
 			if err == nil {
 				if request.id == autoServer {
 					// Returning to Auto succeeds once saved, even if its first
 					// health check cannot find a usable server.
-					check()
+					check(h)
 				} else {
 					issue := ""
-					if c.checkRoutes(ctx) != nil {
+					if c.checkRoutes(ctx, h) != nil {
 						issue = "Configured route check failed"
 					}
-					report(request.id, issue, nil)
+					report(h, request.id, issue, nil)
 				}
+				trigger = "periodic"
 				ticker.Reset(30 * time.Second)
+			} else {
+				control.snapshot.Store(previous)
 			}
 			request.reply <- serverResponse{status: &control.snapshot.Load().ServerStatus, err: err}
 			if errors.Is(err, errServerSelectionUncertain) {
@@ -388,6 +409,8 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 				generation = next
 			}
 			if previousNode != "" && !errors.Is(err, errRouteOverrideRestore) {
+				selection.publish("", "", diagnostics{LastHealthy: history.LastHealthy})
+				trigger = "route-override"
 				state("running")
 				ticker.Reset(0)
 			}
@@ -421,9 +444,10 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 			if err != nil || current != uplink {
 				return errUplinkChanged
 			}
-			if _, err := check(); errors.Is(err, errServerSelectionUncertain) {
+			if _, err := check(begin(trigger)); errors.Is(err, errServerSelectionUncertain) {
 				return err
 			}
+			trigger = "periodic"
 			ticker.Reset(30 * time.Second)
 		}
 	}

@@ -25,6 +25,7 @@ type Request struct {
 }
 
 type Status struct {
+	diagnostics
 	Policy, SavedPolicy, LastProfile, LastPolicy string
 	State                                        string `json:"state"`
 	Profile                                      string `json:"profile,omitempty"`
@@ -75,6 +76,7 @@ func (s Status) MarshalJSON() ([]byte, error) {
 		health = "unknown"
 	}
 	return json.Marshal(struct {
+		diagnostics
 		State           string            `json:"state"`
 		Mode            string            `json:"mode"`
 		Profile         string            `json:"profile"`
@@ -89,7 +91,7 @@ func (s Status) MarshalJSON() ([]byte, error) {
 		OverrideChanged *bool             `json:"override_changed,omitempty"`
 		*ServerStatus
 		Servers []server `json:"servers,omitempty"`
-	}{state, mode, s.Profile, s.Policy, s.SavedPolicy, s.LastProfile, s.LastPolicy, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.OverrideChanged, s.ServerStatus, s.Servers})
+	}{s.diagnostics, state, mode, s.Profile, s.Policy, s.SavedPolicy, s.LastProfile, s.LastPolicy, s.SavedProfile, health, message, map[string]string{"stage": s.State}, s.OverrideChanged, s.ServerStatus, s.Servers})
 }
 
 type sessionProfile struct{ Name string }
@@ -137,6 +139,7 @@ func (d *daemon) snapshot() Status {
 		if snapshot := d.servers.snapshot.Load(); snapshot != nil {
 			status.ServerStatus = &snapshot.ServerStatus
 			status.Health = snapshot.health
+			status.diagnostics = snapshot.diagnostics
 		}
 	}
 	return status

@@ -113,6 +113,7 @@ func mainContext(ctx context.Context, args []string, stdin io.Reader, stdout io.
 		fmt.Fprintln(stdout, "Commands: install, uninstall, subscribe, import, profiles, policies, check, start, run, stop, toggle, status, servers, select, probe, direct, proxy, update-geoip")
 		fmt.Fprintln(stdout, "Session selection: sbm start|run|toggle|check [-o NAME] [-p NAME]")
 		fmt.Fprintln(stdout, "Install: sbm install [--dry-run] [--rename-subscription OLD NEW]")
+		fmt.Fprintln(stdout, "Status: sbm status [-v | --verbose] [--json]")
 		fmt.Fprintln(stdout, "Route probe: sbm probe <domain-or-ip> [--port <port>]")
 		fmt.Fprintln(stdout, "Route overrides: sbm direct|proxy list | add <entry> | del <entry>")
 		return nil
@@ -156,8 +157,19 @@ func mainContext(ctx context.Context, args []string, stdin io.Reader, stdout io.
 		}
 		n, ok = len(args), true
 	}
-	if args[0] == "status" && len(args) == 2 && args[1] == "--json" {
-		n = 2
+	var verbose, jsonStatus bool
+	if args[0] == "status" {
+		for _, arg := range args[1:] {
+			switch {
+			case (arg == "-v" || arg == "--verbose") && !verbose:
+				verbose = true
+			case arg == "--json" && !jsonStatus:
+				jsonStatus = true
+			default:
+				return ErrUsage
+			}
+		}
+		n = len(args)
 	}
 	var dryRun bool
 	var migrateFrom, migrateTo string
@@ -280,12 +292,12 @@ func mainContext(ctx context.Context, args []string, stdin io.Reader, stdout io.
 		if err != nil {
 			return err
 		}
-		if args[0] == "status" && len(args) == 2 {
+		if jsonStatus {
 			return json.NewEncoder(stdout).Encode(status)
 		}
 		fmt.Fprintf(stdout, "State: %s\nMode: %s\nProfile: %s\nPolicy: %s\nDesired profile: %s\nDesired policy: %s\nLast profile: %s\nLast policy: %s\nHealth: %s\n", status.State, status.Mode, status.Profile, status.Policy, status.DesiredProfile, status.DesiredPolicy, status.LastProfile, status.LastPolicy, status.Health)
 		if args[0] == "status" {
-			printServerStatus(stdout, status.ServerStatus)
+			printDiagnostics(stdout, status, verbose, c.now())
 		}
 		if status.Error != "" {
 			fmt.Fprintf(stdout, "Error: %s\n", status.Error)
