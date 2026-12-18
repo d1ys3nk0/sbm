@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -335,5 +336,53 @@ func TestBackgroundNotificationsAcrossAutomaticRetry(t *testing.T) {
 			t.Fatalf("unexpected alert %q", got)
 		default:
 		}
+	})
+}
+
+func TestRetryAfterVerifiedConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var starts []time.Time
+		d := &daemon{ctx: ctx,
+			load: func(string) (sessionProfile, error) { return sessionProfile{}, nil },
+			run: func(ctx context.Context, _ sessionProfile, state func(string), _ func(verifiedNode)) error {
+				starts = append(starts, time.Now())
+				state("connecting")
+				state("running")
+				switch len(starts) {
+				case 9:
+					state("healthy")
+				case 10:
+					<-ctx.Done()
+					return ctx.Err()
+				default:
+					state("unhealthy")
+				}
+				return errors.New("lost session")
+			},
+		}
+		done := d.launch("office", true, "office")
+		synctest.Wait()
+		for i, seconds := range []int{5, 10, 20, 40, 80, 160, 300, 300, 5} {
+			if i == 8 {
+				status := d.snapshot()
+				if status.State != "failed" || status.Health != "unknown" {
+					t.Errorf("after loss: state %q health %q", status.State, status.Health)
+				}
+				data, err := json.Marshal(status)
+				if err != nil || !json.Valid(data) || !strings.Contains(string(data), `"health":"unknown"`) {
+					t.Errorf("failed status: %s (%v)", data, err)
+				}
+			}
+			delay := time.Duration(seconds) * time.Second
+			time.Sleep(delay)
+			synctest.Wait()
+			if len(starts) != i+2 || starts[i+1].Sub(starts[i]) != delay {
+				t.Fatalf("expected attempt %d after %s, got %d attempts", i+2, delay, len(starts))
+			}
+		}
+		cancel()
+		<-done
 	})
 }

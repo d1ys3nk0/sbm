@@ -148,6 +148,10 @@ func (d *daemon) snapshot() Status {
 func (d *daemon) setState(state string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.setStateLocked(state)
+}
+
+func (d *daemon) setStateLocked(state string) {
 	if state == "healthy" || state == "unhealthy" {
 		d.status.Health = state
 		return
@@ -156,9 +160,16 @@ func (d *daemon) setState(state string) {
 	if state != "running" {
 		d.status.Health = "unknown"
 	}
-	if state == "connecting" {
+	if state == "connecting" || state == "waiting-network" || state == "stopped" {
 		d.status.Error = ""
 	}
+}
+
+func (d *daemon) recoveryFailed() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.setStateLocked("failed")
+	d.status.Error = "network recovery failed; check private logs"
 }
 
 func (d *daemon) stopWorker() error {
@@ -175,8 +186,7 @@ func (d *daemon) stopWorker() error {
 	}
 	d.mu.Lock()
 	d.status.Profile, d.status.Policy = "", ""
-	d.status.State = "stopped"
-	d.status.Error = ""
+	d.setStateLocked("stopped")
 	d.mu.Unlock()
 	return nil
 }
@@ -191,7 +201,7 @@ func (d *daemon) launch(name string, persistent bool, policies ...string) <-chan
 	d.cancel, d.done = cancel, done
 	d.mu.Lock()
 	d.status.Profile, d.status.Policy = name, policy
-	d.status.State = "waiting-network"
+	d.setStateLocked("waiting-network")
 	d.mu.Unlock()
 	session := d.session
 	d.session = nil
@@ -219,7 +229,7 @@ func (d *daemon) launch(name string, persistent bool, policies ...string) <-chan
 				continue
 			}
 			reportState := func(state string) {
-				if state == "connected" {
+				if state == "healthy" {
 					delay = 5 * time.Second
 				}
 				d.setState(state)
@@ -245,36 +255,21 @@ func (d *daemon) launch(name string, persistent bool, policies ...string) <-chan
 				d.mu.Unlock()
 			}
 			cleanupFailed = errors.Is(err, errSessionCleanup)
+			if cleanupFailed {
+				d.recoveryFailed()
+				notifications.observe(verifiedNode{})
+				fmt.Fprintln(os.Stderr, "sbm:", err)
+				return
+			}
 			if ctx.Err() != nil {
-				if cleanupFailed {
-					notifications.observe(verifiedNode{})
-					d.mu.Lock()
-					d.status.State = "failed"
-					d.status.Error = "network recovery failed; check private logs"
-					d.mu.Unlock()
-					fmt.Fprintln(os.Stderr, "sbm:", err)
-				} else {
-					d.setState("stopped")
-				}
+				d.setState("stopped")
 				return
 			}
 			notifications.observe(verifiedNode{})
-			if cleanupFailed {
-				d.mu.Lock()
-				d.status.State = "failed"
-				d.status.Error = "network recovery failed; check private logs"
-				d.mu.Unlock()
-				return
-			}
 			if err == nil {
 				d.setState("stopped")
 			} else {
-				d.mu.Lock()
-				d.status.State = "failed"
-				if errors.Is(err, errSessionCleanup) {
-					d.status.Error = "network recovery failed; check private logs"
-				}
-				d.mu.Unlock()
+				d.setState("failed")
 				fmt.Fprintln(os.Stderr, "sbm:", err)
 			}
 			if (!persistent && !errors.Is(err, errUplinkChanged)) || !pause(ctx, delay) {
@@ -524,10 +519,7 @@ func serveDaemonAtRoot(ctx context.Context, c *controller) error {
 	if saved.Autostart {
 		if err := d.resumeBackground(saved.Profile, saved.Policy); err != nil {
 			fmt.Fprintln(os.Stderr, "sbm: could not recover saved session:", err)
-			d.mu.Lock()
-			d.status.State = "failed"
-			d.status.Error = "network recovery failed; check private logs"
-			d.mu.Unlock()
+			d.recoveryFailed()
 		}
 	} else if delegated {
 		d.recoverDaemonStopped()
@@ -563,8 +555,7 @@ func (d *daemon) recoverDaemonStopped() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sbm: could not clean stale network state:", err)
-		d.status.State = "failed"
-		d.status.Error = "network recovery failed; check private logs"
+		d.recoveryFailed()
 	}
 }
 
