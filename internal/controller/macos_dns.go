@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -20,12 +21,13 @@ var (
 	primaryService = regexp.MustCompile(`(?m)^\s*PrimaryService\s*:\s*([0-9A-Fa-f-]{36})\s*$`)
 	resolverBlock  = regexp.MustCompile(`(?m)^resolver #[0-9]+\s*$`)
 	resolverDomain = regexp.MustCompile(`(?m)^\s*domain\s*:`)
+	resolverPort   = regexp.MustCompile(fmt.Sprintf(`(?m)^\s*port\s*:\s*%d\s*$`, macOSDNSPort))
 	resolverServer = regexp.MustCompile(`(?m)^\s*nameserver\[[0-9]+\]\s*:\s*(\S+)`)
 )
 
 type resolverOverride struct {
 	done  <-chan struct{}
-	check func() bool
+	check func() error
 	close func()
 }
 
@@ -60,7 +62,7 @@ func hasOnlySBMDefaultDNS(output string) bool {
 			continue
 		}
 		for _, match := range resolverServer.FindAllStringSubmatch(block, -1) {
-			if match[1] != "127.0.0.1" {
+			if match[1] != "127.0.0.1" || !resolverPort.MatchString(block) {
 				return false
 			}
 			count++
@@ -69,23 +71,25 @@ func hasOnlySBMDefaultDNS(output string) bool {
 	return count == 1
 }
 
-func (c *controller) openMacOSResolver(ctx context.Context) (*resolverOverride, error) {
-	readService := func() string {
-		state := c.run(2*time.Second, "show State:/Network/Global/IPv4\n", scutil)
-		match := primaryService.FindStringSubmatch(state.stdout)
-		if state.code != 0 || len(match) != 2 {
-			return ""
-		}
-		return match[1]
+func (c *controller) queryResolver(ctx context.Context, input string, args ...string) result {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return c.runCommand(ctx, input, scutil, args...)
+}
+
+func (c *controller) primaryNetworkService(ctx context.Context) string {
+	state := c.queryResolver(ctx, "show State:/Network/Global/IPv4\n")
+	match := primaryService.FindStringSubmatch(state.stdout)
+	if state.code != 0 || len(match) != 2 {
+		return ""
 	}
-	service := readService()
+	return match[1]
+}
+
+func (c *controller) openMacOSResolver(ctx context.Context) (*resolverOverride, error) {
+	service := c.primaryNetworkService(ctx)
 	if service == "" {
 		return nil, errors.New("Could not identify the primary macOS network service")
-	}
-	key := "Setup:/Network/Service/" + service + "/DNS"
-	state := c.run(2*time.Second, "show "+key+"\n", scutil)
-	if state.code != 0 || !strings.Contains(state.stdout, "No such key") {
-		return nil, errors.New("The primary macOS service already has a DNS override")
 	}
 	cmd := exec.Command(scutil)
 	input, err := cmd.StdinPipe()
@@ -96,9 +100,11 @@ func (c *controller) openMacOSResolver(ctx context.Context) (*resolverOverride, 
 		input.Close()
 		return nil, err
 	}
+	owner, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		cmd.Wait()
+		cancel()
 		close(done)
 	}()
 	release := func() {
@@ -110,29 +116,77 @@ func (c *controller) openMacOSResolver(ctx context.Context) (*resolverOverride, 
 			<-done
 		}
 	}
-	if _, err := fmt.Fprintf(input, "d.init\nd.add ServerAddresses * 127.0.0.1\nd.add ServerPort # %d\nadd %s temporary\n", macOSDNSPort, key); err != nil {
+	check := func(startup bool) error {
+		err := c.ensureResolver(owner, service, input, startup)
+		if owner.Err() != nil && ctx.Err() == nil {
+			return errors.New("macOS DNS override session ended")
+		}
+		return err
+	}
+	if err := check(true); err != nil {
 		release()
 		return nil, err
 	}
-	check := func() bool {
-		state := c.run(2*time.Second, "", scutil, "--dns")
-		return state.code == 0 && hasOnlySBMDefaultDNS(state.stdout) && readService() == service
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for ctx.Err() == nil && time.Now().Before(deadline) {
-		select {
-		case <-done:
-			release()
-			return nil, errors.New("Could not register the temporary macOS DNS override")
-		default:
+	return &resolverOverride{done: done, check: func() error { return check(false) }, close: release}, nil
+}
+
+func (c *controller) ensureResolver(parent context.Context, service string, input io.Writer, startup bool) error {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	key := "Setup:/Network/Service/" + service + "/DNS"
+	added, recovering := false, false
+	for ctx.Err() == nil {
+		current := c.primaryNetworkService(ctx)
+		if current != "" && current != service {
+			return errors.New("primary macOS network service changed")
 		}
-		if check() {
-			return &resolverOverride{done: done, check: check, close: release}, nil
+		if current == service {
+			state := c.queryResolver(ctx, "show "+key+"\n")
+			value := strings.TrimSpace(state.stdout)
+			switch {
+			case state.code != 0 || value == "":
+				// An inconclusive read never authorizes a write.
+			case value == "No such key":
+				if !added && ctx.Err() == nil {
+					// add is conditional, so a competing registration wins the race.
+					if _, err := fmt.Fprintf(input, "d.init\nd.add ServerAddresses * 127.0.0.1\nd.add ServerPort # %d\nadd %s temporary\n", macOSDNSPort, key); err != nil {
+						return fmt.Errorf("register temporary macOS DNS override: %w", err)
+					}
+					added = true
+				}
+			case startup && !added:
+				return errors.New("The primary macOS service already has a DNS override")
+			case !isSBMRegistration(value):
+				return errors.New("conflicting macOS DNS configuration")
+			default:
+				dns := c.queryResolver(ctx, "", "--dns")
+				if dns.code == 0 && hasOnlySBMDefaultDNS(dns.stdout) && ctx.Err() == nil {
+					if recovering {
+						fmt.Fprintln(c.errOut, "SBM macOS DNS override restored")
+					}
+					return nil
+				}
+			}
+		}
+		if !startup && !recovering {
+			fmt.Fprintln(c.errOut, "SBM recovering macOS DNS override")
+			recovering = true
 		}
 		if !pause(ctx, 200*time.Millisecond) {
 			break
 		}
 	}
-	release()
-	return nil, errors.New("macOS did not select the SBM DNS resolver")
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	return errors.New("timed out waiting for macOS to select the SBM DNS resolver")
+}
+
+func isSBMRegistration(value string) bool {
+	// scutil prints dictionaries in either key order.
+	fields := strings.Join(strings.Fields(value), " ")
+	const addresses = "ServerAddresses : <array> { 0 : 127.0.0.1 }"
+	port := fmt.Sprintf("ServerPort : %d", macOSDNSPort)
+	return fields == "<dictionary> { "+addresses+" "+port+" }" ||
+		fields == "<dictionary> { "+port+" "+addresses+" }"
 }

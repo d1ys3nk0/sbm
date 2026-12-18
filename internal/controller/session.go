@@ -326,8 +326,11 @@ func (c *controller) runSession(ctx context.Context, name string, state func(str
 		case <-resolverExited:
 			return errors.New("macOS DNS override session ended")
 		case <-resolverCheck:
-			if !resolver.check() {
-				return errors.New("macOS DNS override is no longer active")
+			if err := resolver.check(); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
 			}
 		case err := <-exited:
 			cmd = nil
