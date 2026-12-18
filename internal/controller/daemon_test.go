@@ -343,14 +343,16 @@ func TestRetryAfterVerifiedConnection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		var starts []time.Time
+		starts := make(chan time.Time, 1)
+		attempt := 0
 		d := &daemon{ctx: ctx,
 			load: func(string) (sessionProfile, error) { return sessionProfile{}, nil },
 			run: func(ctx context.Context, _ sessionProfile, state func(string), _ func(verifiedNode)) error {
-				starts = append(starts, time.Now())
+				attempt++
+				starts <- time.Now()
 				state("connecting")
 				state("running")
-				switch len(starts) {
+				switch attempt {
 				case 9:
 					state("healthy")
 				case 10:
@@ -363,6 +365,7 @@ func TestRetryAfterVerifiedConnection(t *testing.T) {
 			},
 		}
 		done := d.launch("office", true, "office")
+		previous := <-starts
 		synctest.Wait()
 		for i, seconds := range []int{5, 10, 20, 40, 80, 160, 300, 300, 5} {
 			if i == 8 {
@@ -376,10 +379,15 @@ func TestRetryAfterVerifiedConnection(t *testing.T) {
 				}
 			}
 			delay := time.Duration(seconds) * time.Second
-			time.Sleep(delay)
-			synctest.Wait()
-			if len(starts) != i+2 || starts[i+1].Sub(starts[i]) != delay {
-				t.Fatalf("expected attempt %d after %s, got %d attempts", i+2, delay, len(starts))
+			select {
+			case started := <-starts:
+				if got := started.Sub(previous); got != delay {
+					t.Fatalf("attempt %d after %s, want %s", i+2, got, delay)
+				}
+				previous = started
+				synctest.Wait()
+			case <-time.After(delay + time.Second):
+				t.Fatalf("missing attempt %d after %s", i+2, delay)
 			}
 		}
 		cancel()
