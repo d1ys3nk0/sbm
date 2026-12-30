@@ -1,0 +1,37 @@
+---
+
+name: Build notifier
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: New notifier tag (notifier-vN)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    # Native compilation and ad-hoc signing require Apple's toolchain.
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate tag and changed inputs
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^notifier-v[1-9][0-9]*$ ]]
+          read -r old_tag old_checksum old_inputs < notifier.lock
+          test "$(sh scripts/notifier-inputs.sh)" != "$old_inputs"
+      - run: sh scripts/build-app.sh
+      - name: Publish helper and print pin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" internal/desktopnotify/assets/notifier.zip --target "$GITHUB_SHA" --title "Notifier ${TAG#notifier-}" --notes 'Signed universal macOS notification helper.' --latest=false
+          printf '%s %s %s\n' "$TAG" "$(shasum -a 256 internal/desktopnotify/assets/notifier.zip | cut -d ' ' -f 1)" "$(sh scripts/notifier-inputs.sh)"

@@ -27,7 +27,7 @@ jobs:
     uses: ./.github/workflows/check.yml
   publish:
     needs: [validate-tag, check]
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -39,6 +39,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - run: sh scripts/fetch-notifier.sh
       - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           distribution: goreleaser
@@ -46,3 +47,4 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}

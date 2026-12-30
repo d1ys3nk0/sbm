@@ -39,7 +39,7 @@ jobs:
           cache: false
       - run: go run github.com/zricethezav/gitleaks/v8@v8.30.0 git --redact --no-banner .
   packaging:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -49,6 +49,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - run: sh scripts/fetch-notifier.sh
+      - name: Select the latest app version
+        run: |
+          tag=$(git tag --list 'v*' --sort=-version:refname | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -n 1)
+          test -n "$tag"
+          echo "GORELEASER_CURRENT_TAG=$tag" >> "$GITHUB_ENV"
       - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           distribution: goreleaser
