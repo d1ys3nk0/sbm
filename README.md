@@ -132,4 +132,4 @@ Release packaging downloads the pinned signed notifier and verifies its checksum
 
 `task go:install` builds the notifier and installs the development CLI to `~/.go/bin/sbm`. Run it as your user. Use `sudo "$HOME/.go/bin/sbm" probe chatgpt.com` to invoke that binary with access to the running session.
 
-Install Go 1.27.4 and run `go test -race ./...` and `go vet ./...`. A canonical version tag triggers the release workflow, which publishes Apple Silicon and Intel macOS archives and `checksums.txt` after checks pass.
+Install Go 1.27.5 and run `go test -race ./...` and `go vet ./...`. A canonical version tag triggers the release workflow, which publishes Apple Silicon and Intel macOS archives and `checksums.txt` after checks pass.
