@@ -25,7 +25,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           [[ "$TAG" =~ ^notifier-v[1-9][0-9]*$ ]]
-          read -r old_tag old_checksum old_inputs < notifier.lock
+          old_inputs=$(cut -d ' ' -f 3 notifier.lock)
           test "$(sh scripts/notifier-inputs.sh)" != "$old_inputs"
       - run: sh scripts/build-app.sh
       - name: Publish helper and print pin
