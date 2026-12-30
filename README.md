@@ -128,7 +128,7 @@ In System Settings → Notifications, select **SBM** to enable banners and Notif
 
 On macOS, `sh scripts/build-app.sh` builds the universal desktop app at `app/build/SBM.app`. To build an installable CLI from source, run the same command before building the Go executable so it embeds the signed app. Normal Go tests can run without building the notifier.
 
-Release packaging downloads the pinned signed notifier and verifies its checksum and source inputs. When `app/` or `scripts/build-app.sh` changes, run the **Build notifier** workflow with a new `notifier-vN` tag, then update `notifier.lock` with the pin printed by the workflow. Helper releases are excluded from the latest app release.
+Release packaging downloads the pinned signed notifier and verifies its checksum and source inputs. When `app/` or `scripts/build-app.sh` changes, run the **Build notifier** workflow on the pull request branch with a new `notifier-vN` tag, then update `notifier.lock` with the pin printed by the workflow before merging. Helper releases are excluded from the latest app release.
 
 `task go:install` builds the notifier and installs the development CLI to `~/.go/bin/sbm`. Run it as your user. Use `sudo "$HOME/.go/bin/sbm" probe chatgpt.com` to invoke that binary with access to the running session.
 
